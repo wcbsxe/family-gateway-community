@@ -1,0 +1,317 @@
+'use strict';
+const el=id=>document.getElementById(id);
+const fmt=n=>n.toLocaleString('zh-CN');
+const date=n=>new Date(n).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
+const titles={'gemini-4-neon':'4 Neon','gemini-4-hydrogen':'4 Hydrogen','gemini-3.8-flash':'3.8 Flash','gemini-helium':'Helium','gemini-4-carbon':'4 Carbon'};
+function add(parent,tag,text='',cls=''){
+  const child=document.createElement(tag);
+  child.textContent=text;
+  child.className=cls;
+  parent.append(child);
+  return child;
+}
+function breakdown(m) {
+  return '可见合计 '+fmt(m.total_tokens+m.partial_tokens)+' Token · 完整 '+m.reported+' 次 · 部分 '+m.partial+' 次（'+fmt(m.partial_tokens)+' Token） · 无用量 '+(m.unknown-m.partial)+' 次 · 待确认 '+m.pending+' 次';
+}
+function meter(card,title,left,max){
+  const row=add(card,'div','','row metric');
+  add(row,'b',title+'剩余 '+fmt(left));
+  add(row,'small','参考上限 '+fmt(max));
+  const percent=Math.max(0,Math.min(100,100*left/max));
+  const bar=add(add(card,'div','','track'),'div','',percent<=20?'warn':'');
+  bar.style.width=percent+'%';
+}
+const groupName=g=>g==='family02'?'二号家庭组':'一号家庭组';
+const states={
+  ok:['登录正常','已有成功记录，当前未检测到登录失效。'],
+  pending:['待验证','凭据已保存，等待正常使用产生成功记录，无需反复导入。'],
+  expired:['登录失效','请重新登录 Google 并联系管理员更新授权。恢复前无法生成，历史用量仍可查看。'],
+  missing:['凭据缺失','请联系管理员检查账号绑定和登录凭据。'],
+  disabled:['账号已停用','请联系管理员确认上游账号状态。'],
+  unknown:['状态未知','暂时无法确认登录状态，请稍后刷新。']
+};
+function describe(health){
+  const [label,hint]=states[health?.state]||states.unknown;
+  const cooling=Object.values(health?.cooldowns||{}).filter(until=>until>Date.now()).length;
+  return {label:label+(cooling?' · '+cooling+' 个模型冷却中':''),hint,
+    attention:health?.state!=='ok'||cooling>0};
+}
+function cooldown(row,health,model){
+  const until=health?.cooldowns?.[model];
+  if(until>Date.now())add(row,'p','冷却中，预计 '+date(until)+' 恢复（北京时间）','warn metric');
+}
+let selectedGroup='family01';
+function render(data,user){
+  if(data.admin)return renderAdmin(data);
+  el('heading').textContent=data.group?groupName(data.group)+' · 我的用量':'我的用量';
+  const {window:w,pools}=data.quota;
+  const status=describe(data.health);
+  const banner=el('health');
+  banner.className=status.attention?'health attention':'health';
+  add(banner,'b',status.label);
+  add(banner,'small',status.hint);
+  let attempts=0,tokens=0,uncertain=0;
+  const cards=el('cards');
+  cards.replaceChildren();
+  for(const [key,p] of Object.entries(pools)){
+    const me=p.personal;
+    tokens+=me.total_tokens;
+    attempts+=me.attempts;
+    uncertain+=me.pending+me.unknown;
+    const card=add(cards,'article');
+    const row=add(card,'div','','row');
+    add(row,'h3','Gemini '+titles[key]);
+    add(row,'span',data.shared?'共享预估':'独享预估','tag');
+    const cd=p.daily_cooldown;
+    if(!cd)cooldown(card,data.health,key);
+    if(cd){
+      const reason={request:'次数',token:'Token',unknown:'额度'}[cd.dimension];
+      add(card,'p',(cd.scope==='account'?'账号':'模型')+'每日'+reason+'冷却中，预计 '+date(cd.until_ms)+' 恢复','warn metric');
+    }else if(p.reference){
+      meter(card,'次数',p.estimated_remaining.requests,p.reference.requests);
+      meter(card,'Token ',p.estimated_remaining.tokens,p.reference.tokens);
+    }else add(card,'p','暂无该套餐的额度参考值','metric');
+    add(card,'p','我已派发 '+fmt(me.attempts)+' 次 · 已确认 '+fmt(me.total_tokens)+' Token','detail');
+    add(card,'small','输入 '+fmt(me.input_tokens)+' · 输出 '+fmt(me.output_tokens));
+    add(card,'p',breakdown(me),'detail');
+    if(p.incomplete)add(card,'p','账号有未确认消耗，剩余估算可能偏高。','warn');
+  }
+  el('identity').textContent=(user.display_name||user.username||'成员')+' · #'+user.id+' · '+date(Date.now())+' 更新';
+  el('tokens').textContent=fmt(tokens);
+  el('summary').textContent='当前展示的模型共派发 '+fmt(attempts)+' 次 · 未知或待确认 '+uncertain+' 次';
+  el('reset').textContent='预计 '+date(w.reset_ms)+' 重置 · 北京时间';
+  const t=data.totals;
+  el('history').replaceChildren();
+  for(const [name,value] of [['上游派发',t.attempts],['已确认 Token',t.total_tokens],['输入 Token',t.input_tokens],['输出 Token',t.output_tokens]]){
+    const box=add(el('history'),'div');
+    add(box,'small',name);
+    add(box,'b',fmt(value));
+  }
+  el('extra').textContent='后端请求 '+t.requests+' · 未派发 '+t.not_sent+' · 重试 '+t.retries+' · 续写 '+t.continuations+' · '+breakdown(t)+' · 缓存 '+fmt(t.cached_tokens)+' · 思考 '+fmt(t.thinking_tokens);
+  el('notice').hidden=true;
+  el('content').hidden=false;
+}
+function renderAdmin(data){
+  const root=el('admin');
+  root.replaceChildren();
+  root.hidden=false;el('notice').hidden=true;
+  const accountName=a=>a.tier+' · '+a.id.slice(0,8);
+  el('heading').textContent='家庭组管理';
+  el('identity').textContent='管理员 · '+date(Date.now())+' 更新 · 北京时间';
+  if(data.groups){
+    const all=data;
+    const tabs=add(root,'div','','groups');
+    for(const view of all.groups){
+      const title=groupName(view.group);
+      const tab=add(tabs,'button',title);
+      tab.setAttribute('aria-pressed',String(view.group===selectedGroup));
+      const expired=view.accounts?.filter(a=>a.health?.state==='expired').length;
+      add(tab,'small',view.offline?'暂时无法连接':view.lines.length+' / '+view.capacity+' 已绑定 · '+view.lines.filter(l=>!l.paused).length+' 未暂停');
+      if(expired)add(tab,'small',expired+' 个账号登录失效','attention');
+      tab.onclick=()=>{selectedGroup=view.group;renderAdmin(all)};
+    }
+    data=all.groups.find(v=>v.group===selectedGroup);
+    if(data.offline){
+      add(root,'article',groupName(data.group)+'暂时无法连接，请稍后刷新。另一组可独立查看。');
+      return;
+    }
+  }
+  const hero=add(root,'section','','hero');
+  add(hero,'small',(data.group?groupName(data.group)+' · ':'')+'当前绑定 · 本周期已确认 Token');
+  const sum=l=>Object.values(l.quota.pools).reduce((n,p)=>n+p.personal.total_tokens,0);
+  add(hero,'strong',data.lines.length?fmt(data.lines.reduce((n,l)=>n+sum(l),0)):'待接入');
+  add(hero,'p',data.lines.length+' / '+data.capacity+' 条线路 · '+data.accounts.length+' 个上游账号 · '+data.lines.reduce((n,l)=>n+l.active,0)+' 个在途请求');
+  const device=add(root,'article','','block');
+  add(device,'h2',data.paired?'设备已配对':'配对管理设备');
+  add(device,'p',data.paired?'每次修改都需要已登记设备验证。账号导入和密钥恢复保留在 SSH 后台。':'查看无需密钥。请通过 SSH 获取 5 分钟有效的一次性配对码，选择本机 Windows Hello 或实体安全密钥。');
+  const supported=window.PublicKeyCredential && PublicKeyCredential.parseCreationOptionsFromJSON &&
+    PublicKeyCredential.parseRequestOptionsFromJSON && PublicKeyCredential.prototype.toJSON;
+  if(!supported)add(device,'p','此浏览器只能查看。请在新版 Edge 或 Chrome 中使用设备验证。','warn');
+  if(!data.paired&&supported){
+    const row=add(device,'div','','actions');
+    const code=add(row,'input');
+    code.type='password';code.autocomplete='off';code.placeholder='SSH 一次性配对码';
+    add(row,'button','配对此设备').onclick=()=>{
+      const value=code.value.trim();code.value='';
+      if(value)authorize({type:'pair',code:value});
+    };
+  }
+  add(root,'h2','账号池','block');
+  const accounts=add(root,'article');
+  for(const a of data.accounts){
+    const row=add(accounts,'div','','row');
+    add(row,'b',accountName(a));
+    const status=describe(a.health);
+    add(row,'small',status.label,status.attention?'attention':'');
+    add(row,'p',data.lines.filter(l=>l.account===a.id).map(l=>l.name).join('、')||'空闲');
+  }
+  if(data.waiting?.length){
+    add(root,'h2','等待首次绑定','block');
+    const list=add(root,'article');
+    for(const m of data.waiting){
+      const row=add(list,'div','','row');
+      add(row,'b','线路 '+m.slot+' · '+m.name);
+      add(row,'small','未绑定','tag');
+    }
+  }
+  if(data.lines.length)add(root,'h2','成员线路 · 点击展开','block');
+  for(const l of [...data.lines].sort((a,b)=>sum(b)-sum(a))){
+    const box=add(root,'article','','adminline');
+    const acc=data.accounts.find(a=>a.id===l.account);
+    const details=add(box,'details');
+    const status=describe(acc?.health||{state:'missing'});
+    const line=l.draining?'换绑中 · ':l.paused?'已暂停 · ':'';
+    add(details,'summary',l.name+'　'+fmt(sum(l))+' Token · '+line+status.label,status.attention?'attention':'');
+    add(details,'p',status.hint);
+    add(details,'p','线路 '+l.slot+' · '+(acc?accountName(acc):'账号缺失')+' · '+(l.shared?'共享':'独享')+' · 在途 '+l.active);
+    if(data.paired&&supported&&!l.draining){
+      const row=add(details,'div','','actions');
+      const select=add(row,'select');
+      add(select,'option','选择新账号').value='';
+      for(const a of data.accounts.filter(a=>a.ready&&(data.allow_shared||!data.lines.some(other=>other.account===a.id))))add(select,'option',accountName(a)+' · '+describe(a.health).label).value=a.id;
+      const label=add(row,'label','允许共享 ');
+      label.hidden=!data.allow_shared;
+      const shared=add(label,'input');shared.type='checkbox';shared.disabled=!data.allow_shared;
+      const base={group:data.group,slot:l.slot,version:l.version,paused:l.paused};
+      const labelName=(data.group?groupName(data.group)+' · ':'')+l.name;
+      add(row,'button','换绑').onclick=()=>{
+        if(!select.value)return;
+        const target=select.selectedOptions[0].textContent;
+        if(confirm('将 '+labelName+' 换绑至 '+target+'（'+(shared.checked?'共享':'独享')+'）？等待期间该线路暂不接收新请求，最多等待两分钟。'))
+          authorize({type:'sign',operation:{...base,action:'bind',account:select.value,shared:!!data.allow_shared&&shared.checked}});
+      };
+      const action=l.paused?'恢复':'暂停';
+      add(row,'button',action).onclick=()=>{
+        if(confirm('确认'+action+' '+labelName+' 的线路？'))authorize({type:'sign',operation:{...base,action:l.paused?'resume':'pause'}});
+      };
+    }
+    add(details,'small','预计 '+date(l.quota.window.reset_ms)+' 重置 · 账号剩余采用社区参考值');
+    for(const [key,p] of Object.entries(l.quota.pools)){
+      const tile=add(details,'div','','pool');
+      if(!p.daily_cooldown)cooldown(tile,acc?.health,key);
+      add(tile,'b',titles[key]+' · '+p.personal.attempts+' 次 · 已确认 '+fmt(p.personal.total_tokens)+' Token');
+      add(tile,'small',breakdown(p.personal));
+      const left=p.estimated_remaining;
+      add(tile,'p',p.daily_cooldown?'日冷却至 '+date(p.daily_cooldown.until_ms):left?'账号预估剩 '+left.requests+' 次 / '+fmt(left.tokens)+' Token':'暂无参考值');
+      if(p.incomplete)add(tile,'small','含未确认用量，剩余估算可能偏高');
+    }
+  }
+  add(root,'footer','本周期只统计各成员当前账号下的已确认用量。'+(data.allow_shared?'共享账号的剩余量不要重复相加。':'每位成员独占一个上游账号。'));
+  root.hidden=false;el('notice').hidden=true;
+}
+let generation=0,controller,session,busy=false;
+async function authorize(payload){
+  if(busy||!session)return;
+  busy=true;
+  const id=generation;
+  const post=async body=>{
+    if(id!==generation)throw new Error('会话已变化');
+    const r=await fetch('/family/api/device',{method:'POST',cache:'no-store',redirect:'error',
+      headers:{'Content-Type':'application/json',Authorization:'Bearer '+session.access_token,'New-Api-User':String(session.user.id)},
+      body:JSON.stringify(body)});
+    const result=await r.json();
+    if(!r.ok)throw new Error(result.error||'操作未完成');
+    return result;
+  };
+  try{
+    const options=await post(payload);
+    if(id!==generation)return;
+    const credential=payload.type==='pair'?
+      await navigator.credentials.create({publicKey:PublicKeyCredential.parseCreationOptionsFromJSON(options)}):
+      await navigator.credentials.get({publicKey:PublicKeyCredential.parseRequestOptionsFromJSON(options)});
+    await post({type:'finish',challenge:options.challenge,response:credential.toJSON()});
+    if(id===generation){await load();alert('验证成功，操作已完成')}
+  }catch(e){
+    if(id===generation)alert(e.name==='NotAllowedError'?'已取消或设备验证超时':e.message);
+  }finally{busy=false}
+}
+function clear(){
+  loading=false;
+  generation++;
+  controller?.abort();
+  session=null;
+  el('admin').hidden=true;
+  el('admin').replaceChildren();
+  el('heading').textContent='家庭组';
+  el('content').hidden=true;
+  for(const key of ['identity','health','cards','tokens','summary','reset','history','extra','notice'])el(key).replaceChildren();
+  el('notice').hidden=false;
+}
+let refreshAfter=0,autoAfter=0,loading=false;
+function showBackoff(){
+  const seconds=Math.ceil((refreshAfter-Date.now())/1000);
+  if(seconds<=0)return false;
+  el('notice').textContent='登录刷新过于频繁，请在 '+date(refreshAfter)+'（北京时间，约 '+seconds+' 秒后）再试。';
+  return true;
+}
+function onVisible(){
+  if(document.hidden||session||loading||showBackoff())return;
+  // Hiding discards identity. Never reuse a hidden tab's token across users.
+  if(Date.now()<autoAfter){
+    el('notice').textContent='为保护账号信息，已隐藏用量。请点击“刷新用量”重新确认身份。';
+    return;
+  }
+  return load();
+}
+async function load(){
+  if(document.hidden||loading)return;
+  const prior=session;
+  clear();
+  if(showBackoff())return;
+  const id=generation;
+  loading=true;
+  controller=new AbortController();
+  const signal=controller.signal;
+  const timer=setTimeout(()=>{if(id===generation)controller.abort()},15000);
+  el('notice').textContent='正在查询我的用量…';
+  try{
+    async function login(){
+      const refresh=async()=>{
+        if(id!==generation)return;
+        autoAfter=Date.now()+90000;
+        const r=await fetch('/api/user/auth/refresh',{method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error',signal});
+        if(r.status===429){
+          const retry=r.headers?.get('Retry-After');
+          const until=retry && /^\d+$/.test(retry)?Date.now()+Number(retry)*1000:Date.parse(retry);
+          refreshAfter=Number.isFinite(until)&&until>Date.now()?until:Date.now()+60000;
+        }
+        if(!r.ok)throw r.status;
+        const body=await r.json();
+        if(id!==generation)return;
+        if(!body.success||!body.data?.access_token||!body.data.user?.id)throw 401;
+        session=body.data;
+      };
+      if(navigator.locks)await navigator.locks.request('new-api:auth-refresh',{signal},refresh);
+      else await refresh();
+    }
+    if(prior)session=prior;
+    else await login();
+    if(id!==generation)return;
+    const days=Number(el('range').value);
+    const url='/family/api/usage'+(days?'?start_ms='+(Date.now()-days*86400000):'');
+    const query=()=>fetch(url,{headers:{Authorization:'Bearer '+session.access_token,'New-Api-User':String(session.user.id)},cache:'no-store',redirect:'error',signal});
+    let response=await query();
+    if(response.status===401&&prior&&id===generation){
+      session=null;
+      await login();
+      if(id!==generation)return;
+      response=await query();
+    }
+    if(!response.ok)throw response.status;
+    const data=await response.json();
+    if(id===generation)render(data,session.user);
+  }catch(err){
+    if(id!==generation)return;
+    clear();
+    if(showBackoff())return;
+    const box=el('notice');
+    box.textContent=err===401?'请先登录 New API，然后回到此页刷新。 ':err===403?'当前账号未绑定或线路已暂停，请联系管理员。 ':'暂时无法更新，请稍后刷新。 ';
+    if(err===401)add(box,'a','前往登录 ↗').href='/login';
+  }finally{clearTimeout(timer);if(id===generation)loading=false}
+}
+el('refresh').onclick=load;
+el('range').onchange=load;
+window.addEventListener('pagehide',clear);
+window.addEventListener('pageshow',onVisible);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)clear();else onVisible()});
+window.addEventListener('storage',()=>{clear();el('notice').textContent='站点状态发生变化，请刷新用量。'});

@@ -1,0 +1,116 @@
+"""Private routing database. One writer per family gateway."""
+
+import re
+import sqlite3
+from pathlib import Path
+
+from .profile import capacity, testing
+
+
+def _expand_slots(db: sqlite3.Connection, size: int) -> None:
+    """Expand slot CHECK constraint before enabling foreign keys on startup."""
+    row = db.execute("SELECT sql FROM sqlite_master WHERE name='slots'").fetchone()
+    if not row:
+        return
+    match = re.search(r"BETWEEN 1 AND (\d+)", row[0])
+    if not match or int(match.group(1)) >= size:
+        return
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(f"""CREATE TABLE expanded_slots (
+            id INTEGER PRIMARY KEY CHECK(id BETWEEN 1 AND {size}),
+            paused INTEGER NOT NULL DEFAULT 1 CHECK(paused IN (0,1))
+        )""")
+        db.execute("INSERT INTO expanded_slots SELECT id,paused FROM slots")
+        db.execute("DROP TABLE slots")
+        db.execute("ALTER TABLE expanded_slots RENAME TO slots")
+        if db.execute("PRAGMA foreign_key_check").fetchone():
+            raise sqlite3.IntegrityError("invalid family bindings")
+
+
+def open_database(path: Path) -> sqlite3.Connection:
+    db = sqlite3.connect(path, timeout=1)
+    try:
+        db.execute("PRAGMA foreign_keys=OFF")
+        lab = testing()
+        size = capacity()
+        existing = db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        if ("instance_profile",) in existing:
+            if db.execute("SELECT testing FROM instance_profile").fetchall() != [(int(lab),)]:
+                raise ValueError("profile mismatch: use a separate family database")
+        elif existing and not lab:
+            raise ValueError("production requires a clean, dedicated database")
+        # Validate ownership before changing persistent journal settings.
+        if db.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
+            raise RuntimeError("family database requires SQLite WAL on local storage")
+        if existing and size > 5:
+            _expand_slots(db, size)
+        db.execute("PRAGMA foreign_keys=ON")
+        db.executescript(f"""
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS instance_profile (
+            id INTEGER PRIMARY KEY CHECK(id=1), testing INTEGER NOT NULL CHECK(testing={int(lab)})
+        );
+        INSERT OR IGNORE INTO instance_profile VALUES(1,{int(lab)});
+        CREATE TABLE IF NOT EXISTS slots (
+            id INTEGER PRIMARY KEY CHECK(id BETWEEN 1 AND {size}),
+            paused INTEGER NOT NULL DEFAULT 1 CHECK(paused IN (0,1))
+        );
+
+        CREATE TABLE IF NOT EXISTS bindings (
+            version INTEGER PRIMARY KEY,
+            slot INTEGER NOT NULL REFERENCES slots(id),
+            member INTEGER NOT NULL CHECK(member>{0 if lab else 1}),
+            account TEXT NOT NULL CHECK(length(account)>0),
+            shared INTEGER NOT NULL CHECK(shared IN (0,{int(lab)})),
+            started_ns INTEGER NOT NULL,
+            ended_ns INTEGER
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS current_slot ON bindings(slot) WHERE ended_ns IS NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS current_member ON bindings(member) WHERE ended_ns IS NULL;
+        CREATE TABLE IF NOT EXISTS requests (
+            id TEXT PRIMARY KEY, node TEXT NOT NULL, binding INTEGER NOT NULL REFERENCES bindings(version),
+            model TEXT NOT NULL, streaming INTEGER NOT NULL, complete INTEGER NOT NULL,
+            started_ns INTEGER NOT NULL, ended_ns INTEGER, state TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS attempts (
+            request_id TEXT NOT NULL REFERENCES requests(id), seq INTEGER NOT NULL,
+            retry INTEGER NOT NULL, round INTEGER NOT NULL, started_ns INTEGER NOT NULL,
+            ended_ns INTEGER, state TEXT NOT NULL, input_tokens INTEGER, output_tokens INTEGER,
+            cached_tokens INTEGER, thinking_tokens INTEGER, PRIMARY KEY(request_id,seq)
+        );
+        CREATE TABLE IF NOT EXISTS attempt_events (
+            request_id TEXT NOT NULL, seq INTEGER NOT NULL, finish_code INTEGER,
+            output_kind TEXT NOT NULL, outcome TEXT NOT NULL,
+            PRIMARY KEY(request_id,seq),
+            FOREIGN KEY(request_id,seq) REFERENCES attempts(request_id,seq)
+        );
+        CREATE TABLE IF NOT EXISTS delivery_events (
+            request_id TEXT PRIMARY KEY REFERENCES requests(id),
+            mode TEXT NOT NULL, route_reason TEXT NOT NULL,
+            has_tools INTEGER NOT NULL, structured INTEGER NOT NULL,
+            has_stop INTEGER NOT NULL, max_output INTEGER, result TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS daily_limits (
+            request_id TEXT NOT NULL, seq INTEGER NOT NULL, observed_ns INTEGER NOT NULL,
+            dimension TEXT NOT NULL, scope TEXT NOT NULL, until_ms INTEGER NOT NULL,
+            attempts INTEGER NOT NULL, reported INTEGER NOT NULL, confirmed INTEGER NOT NULL,
+            partial_tokens INTEGER NOT NULL, PRIMARY KEY(request_id,seq),
+            FOREIGN KEY(request_id,seq) REFERENCES attempts(request_id,seq)
+        );
+        CREATE INDEX IF NOT EXISTS by_request_time ON requests(started_ns);
+        CREATE VIEW IF NOT EXISTS usage_by_attempt AS
+            SELECT r.node,b.member,b.slot,b.account,r.binding,r.model,r.streaming,r.complete,a.*
+            FROM attempts a JOIN requests r ON a.request_id=r.id JOIN bindings b ON r.binding=b.version;
+        """)
+        db.executemany("INSERT OR IGNORE INTO slots(id) VALUES(?)", [(i,) for i in range(1, size + 1)])
+        if not lab:
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS exclusive_account "
+                       "ON bindings(account) WHERE ended_ns IS NULL")
+        db.commit()
+        # Bound SQLite's built-in busy retries on the single ASGI writer.
+        db.execute("PRAGMA busy_timeout=25")
+    except Exception:
+        db.close()
+        raise
+    return db

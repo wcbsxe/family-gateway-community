@@ -1,0 +1,118 @@
+"""Internal family reporting, isolated from generation and upstream sessions."""
+
+import asyncio
+import hashlib
+import hmac
+import os
+import sqlite3
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+from fastapi import APIRouter, HTTPException, Request, Response
+
+from aistudio_api.family.admin import health, ready
+from aistudio_api.family.bindings import Unavailable
+from aistudio_api.family.identity import member_id
+from aistudio_api.family.usage_summary import usage_summary
+
+from .routes_family_admin import Change, dashboard, update
+from .state import runtime_state
+
+router = APIRouter(include_in_schema=False)
+
+
+def _bridge(request: Request) -> bytes:
+    directory = os.getenv("CREDENTIALS_DIRECTORY")
+    if directory and request.client and request.client.host in ("127.0.0.1", "::1"):
+        try:
+            key = (Path(directory) / "family-control").read_bytes().strip()
+        except OSError:
+            key = b""
+        supplied = request.headers.get("x-family-control", "").encode()
+        if len(key) >= 32 and hmac.compare_digest(key, supplied):
+            return key
+    raise HTTPException(403, "管理认证失败")
+
+
+def _alias(key: bytes, account: str) -> str:
+    return hmac.new(key, account.encode(), hashlib.sha256).hexdigest()[:16]
+
+
+@router.get("/api/family/control")
+async def overview(request: Request, response: Response):
+    key = _bridge(request)
+    data = await dashboard(request, response)
+    for account in data["accounts"]:
+        account.pop("name")
+        account["id"] = _alias(key, account["id"])
+    for row in data["lines"]:
+        row.pop("member")
+        row["account"] = _alias(key, row["account"])
+    return data
+
+
+@router.post("/api/family/control/{slot}")
+async def signed_change(slot: int, cmd: Change, request: Request, response: Response):
+    key = _bridge(request)
+    if cmd.action == "bind":
+        accounts = request.app.state.family.service.list_accounts()
+        matches = [a.id for a in accounts if _alias(key, a.id) == cmd.account]
+        if len(matches) != 1:
+            raise HTTPException(409, "账号已变化")
+        cmd = cmd.model_copy(update={"account": matches[0]})
+    return await update(slot, cmd, request, response)
+
+
+@router.get("/api/family/me/usage")
+async def my_usage(
+    request: Request, response: Response, start_ms: int = 0, end_ms: int | None = None
+):
+    family = getattr(request.app.state, "family", None)
+    if (
+        not family
+        or not request.client
+        or request.client.host not in {"127.0.0.1", "::1"}
+    ):
+        raise HTTPException(404, "接口不可用")
+    member = member_id(request, family.key)
+    params = request.query_params
+    if set(params) - {"start_ms", "end_ms"} or len(params.multi_items()) != len(params):
+        raise HTTPException(400, "仅接受单个起止时间参数")
+    now_ms = time.time_ns() // 1_000_000
+    if end_ms is None:
+        end_ms = now_ms + 1
+    if not 0 <= start_ms < end_ms <= (2**63 - 1) // 1_000_000:
+        raise HTTPException(400, "时间范围无效")
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        with family.bindings.acquire(member) as binding:
+            path = Path(
+                family.bindings.db.execute("PRAGMA database_list").fetchone()[2]
+            )
+            aid = binding.account
+            service = runtime_state.account_service
+            account = service.get_account(aid) if service else None
+            rotator = runtime_state.rotator
+            stats = rotator.get_account_stats(aid) if rotator else None
+            status = health(family.bindings.db, account, stats, ready(service, account))
+            daily = (
+                {k: asdict(v) for k, v in stats.daily_models.items()} if stats else {}
+            )
+            summary = await asyncio.to_thread(
+                usage_summary,
+                path,
+                member,
+                start_ms,
+                end_ms,
+                quota_snapshot=(
+                    now_ms,
+                    {aid: account.tier} if account else {},
+                    {aid: daily},
+                ),
+            )
+            return {"binding": binding.version, "shared": binding.shared, "health": status, **summary}
+    except Unavailable as exc:
+        raise HTTPException(403, "成员未绑定或线路已暂停") from exc
+    except (sqlite3.Error, OSError, ValueError, LookupError) as exc:
+        raise HTTPException(503, "用量账本暂不可用") from exc

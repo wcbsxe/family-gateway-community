@@ -1,0 +1,62 @@
+# 2026-12-17 测试 Pro 的 ListQuotaModels 分组快照。目录可见性与订阅权限另行判断。
+# 每个池名本身也是可识别的模型名。aliases 只列额外名称。
+# 数值参考社区资料与实际用量，仅用于估算。缺失表示未知，不表示零或无权访问。
+# 后续改名或重定向请在末尾追加 changes，保留原始映射。
+source = "community"
+enforcement = "advisory"
+
+# Ultra 暂按 Hydrogen 的参考值估算，Helium 独立计量。
+[pools.gemini-helium]
+Ultra = {requests = 150, tokens = 35000000}
+
+[pools.gemini-4-hydrogen]
+Pro = {requests = 100, tokens = 25000000}
+Ultra = {requests = 150, tokens = 35000000}
+
+[pools.gemini-4-neon]
+Pro = {requests = 50, tokens = 15000000}
+# Ultra 曾在已确认用量约 1478 万时触发每日 Token 限额，暂估 1500 万。
+Ultra = {requests = 150, tokens = 15000000}
+
+[pools.gemini-4-argon]
+Pro = {requests = 50, tokens = 15000000}
+Ultra = {requests = 150, tokens = 20000000}
+
+[pools.gemini-4-carbon]
+Ultra = {requests = 150, tokens = 20000000}
+
+[pools."gemini-3.1-pro"]
+aliases = ["gemini-3.1-pro-preview", "gemini-3.1-pro-preview-customtools", "gemini-3-pro-preview", "gemini-pro-latest"]
+Pro = {requests = 50, tokens = 13000000}
+Ultra = {requests = 100, tokens = 16000000}
+
+[pools."gemini-3.8-flash"]
+aliases = ["gemini-3.7-flash", "gemini-flash-latest"]
+Pro = {requests = 100, tokens = 25000000}
+Ultra = {requests = 150, tokens = 30000000}
+
+[pools."gemini-3.6-flash"]
+aliases = ["gemini-3.5-flash"]
+Pro = {requests = 100, tokens = 25000000}
+Ultra = {requests = 150, tokens = 30000000}
+
+[pools.gemini-3-flash]
+aliases = ["gemini-3-flash-preview"]
+Pro = {requests = 100, tokens = 11000000}
+Ultra = {requests = 150, tokens = 15000000}
+
+[pools."gemini-3.5-flash-lite"]
+aliases = ["gemini-flash-lite-latest"]
+Pro = {requests = 100, tokens = 25000000}
+Ultra = {requests = 150, tokens = 30000000}
+
+[pools."gemini-3.1-flash-lite"]
+aliases = ["gemini-3.1-flash-lite-preview"]
+Pro = {requests = 100, tokens = 11000000}
+Ultra = {requests = 150, tokens = 15000000}
+
+# 以下仅为格式示例，未启用。使用带时区的时间；pool 指向固定池名，不递归跳转。
+# [[changes]]
+# model = "gemini-4-argon"
+# pool = "gemini-4-carbon"
+# effective_at = 2030-01-01T16:00:00+08:00

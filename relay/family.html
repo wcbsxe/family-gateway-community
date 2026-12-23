@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>家庭组 · 用量与管理</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6f5;color:#163734;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main,nav{max-width:1050px;margin:auto;padding:0 24px}nav,header,.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+nav{height:72px;border-bottom:1px solid #d9e3df}nav b{letter-spacing:.05em}
+i{display:inline-block;border:6px solid #087964;border-right-color:#8fcbac;border-radius:50%;width:21px;height:21px;vertical-align:-4px;margin-right:9px}
+a{color:#066a59;text-decoration:none}button,select,.btn{font:inherit;color:inherit;cursor:pointer;padding:8px 16px;border-radius:12px;background:white;border:1px solid #d3e0db}
+button:hover,a:hover{color:#099378}header{margin:36px 0 22px}h1,h2,h3,p{margin:0}h1{font-size:30px;letter-spacing:-.04em}h2{font-size:19px}h3{font-size:17px}
+small,p{font-size:13px;color:#516c67}.hero{color:white;background:#10483f;border-radius:22px;padding:26px 30px;position:relative;isolation:isolate;overflow:hidden}
+.hero:after{content:"";position:absolute;border:42px solid #216255;border-radius:50%;height:215px;width:215px;right:-40px;top:-88px;z-index:-1;box-shadow:0 0 0 28px #155346}
+.hero small,.hero p{color:#cfebe2}.hero strong{font-size:clamp(28px,5vw,44px);font-weight:600;display:block;line-height:1.35;margin:8px 0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.block{margin:29px 0 14px}
+article,#notice{background:white;border:1px solid #dce6e1;border-radius:18px;padding:22px;min-width:0}
+#notice{margin-bottom:18px}.tag{color:#116b55;background:#e6f5ec;border-radius:20px;padding:3px 10px;font-size:12px}
+.track{height:7px;background:#edf1ef;border-radius:10px;margin:7px 0 12px;overflow:hidden}.track div{height:100%;background:#139177;border-radius:10px}
+.track div.warn{background:#cb721d}.warn{color:#994700}.metric{margin-top:15px;font-size:14px}.metric b{font-size:15px}
+.detail{margin-top:15px;border-top:1px solid #e7eeea;padding-top:12px}
+footer{padding:18px 0 36px}.history{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}.history b{display:block;font-size:19px}
+@media(max-width:680px){main,nav{padding:0 16px}.grid{grid-template-columns:1fr}.history{grid-template-columns:1fr 1fr}header{margin:22px 0 16px}.hero,article{padding:18px}h1{font-size:25px}.row{gap:6px}}
+.adminline{margin:12px 0}.adminline summary{cursor:pointer;font-weight:650;font-size:17px}
+.actions{display:flex;flex-wrap:wrap;gap:10px;margin:14px 0;align-items:center}
+.actions select,.actions input{min-width:0;max-width:100%;font:inherit;padding:8px;border-radius:10px;border:1px solid #cadad5}
+.actions button{background:#0a6958;color:white}.actions button:disabled{background:#7e938f}
+.pool{margin:12px 0;padding:12px;background:#f4f8f6;border-radius:12px}
+.groups{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:16px}
+.groups button{text-align:left;padding:12px;font-weight:650}
+.groups small{display:block;font-weight:400;margin-top:3px}
+.groups [aria-pressed=true]{background:#e2f4ed;border-color:#087964;color:#075747}
+.groups button:focus-visible{outline:3px solid #087964;outline-offset:2px}
+#admin .row{overflow-wrap:anywhere}
+.health{display:flex;align-items:baseline;gap:6px 14px;flex-wrap:wrap;margin-bottom:16px;padding:13px 18px;background:#e2f4ed;border-radius:14px;color:#075747}
+.health.attention{background:#fff0dc;color:#814708}
+.health small{color:inherit}.attention{color:#a03420}
+</style>
+<script defer src="/family/family.js"></script></head>
+<body><nav><b><i></i>家庭组</b><a href="/console">返回控制台 ↗</a></nav>
+<main><header><div><h1 id="heading">家庭组</h1><p id="identity">使用 New API 网页账号查看</p></div><button id="refresh">刷新用量</button></header>
+<section id="notice" role="status">正在确认登录状态…</section>
+<div id="admin" hidden></div>
+<div id="content" hidden>
+<div id="health" role="status" class="health"></div>
+<section class="hero"><small>本周期 · 当前绑定账号下我的已确认 Token</small><strong id="tokens"></strong><p id="summary"></p></section>
+<div class="row block"><h2>模型额度</h2><small id="reset"></small></div>
+<div class="grid" id="cards"></div>
+<div class="row block"><h2>个人历史</h2><select id="range" aria-label="历史时间范围"><option value="1">近 24 小时</option><option value="7">近 7 天</option><option value="0">全部记录</option></select></div>
+<article><div id="history" class="history"></div><p id="extra" class="detail"></p></article>
+<footer><p>历史包含曾绑定账号的本人记录。缓存已计入输入，思考已计入输出。未知消耗未计入已确认 Token。</p>
+<p>剩余量按社区参考上限减去网关记录估算，未涵盖站外使用。实际可用量和恢复时间以上游为准。</p></footer>
+</div></main></body></html>

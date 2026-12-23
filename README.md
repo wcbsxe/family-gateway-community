@@ -1,0 +1,86 @@
+# Family Gateway Community Edition
+
+**1.1.6** · [MIT 许可](LICENSE) · [架构图](docs/架构.md) · [单组安装](docs/部署准备清单.md) · [双组部署](docs/双组部署.md) · [维护与发行](docs/维护与发行.md) · [版本记录](CHANGELOG.md)
+
+面向小组的自托管 Gemini 网关，提供 OpenAI 兼容入口、独立账号绑定、用量查询和管理员设备验证。
+
+**这是源码增量包。** 后端需要按固定版本组装。包内没有运行中的服务、用户数据或可用凭据。只想阅读源码时，无需准备账号。
+
+## 请求如何处理
+
+1. Node Relay 处理流式保活和家庭面板。New API 验证用户密钥、分组及渠道。
+2. 渠道规则将认证身份映射到成员。Python 后端检查槽位、绑定和可用状态，再向绑定账号派发请求。
+3. 后端记录派发及用量。成员查看本人统计，管理员管理绑定。额度配置是参考值，实际可用量取决于上游。
+
+| 目标 | 从这里开始 |
+|---|---|
+| 阅读成员隔离逻辑 | [绑定](backend/src/aistudio_api/family/bindings.py) · [请求检查](backend/src/aistudio_api/family/request_guard.py) |
+| 查看流式处理与工具兼容 | [入口](relay/router.js) · [响应处理](backend/src/aistudio_api/application/response_wrapper.py) |
+| 理解额度统计 | [用量汇总](backend/src/aistudio_api/family/usage_summary.py) · [参考额度](backend/defaults/family_quota_pools.toml) |
+| 自行部署 | [单组部署指南](docs/部署准备清单.md) · [配置示例](config/production.env.example) |
+| 核对来源 | [依赖及许可说明](THIRD_PARTY_NOTICES.md) · [后端基线](backend.lock) · [New API 基线](new-api/version.lock) |
+
+指南采用单组五槽示例。双组需要额外配置独立后端、可信分组、受限通信和成员名单。生产采用六槽时，在后端和单组入口同步设置 FAMILY_CAPACITY=6。入口使用 Node.js 20+。
+
+## 两种实例
+
+| FAMILY_PROFILE | 容量 | 规则 |
+|---|---:|---|
+| production | 5 或 6 | 默认五个独占成员槽位。管理账号 ID 1 不允许生成。每个成员只能绑定一个上游账号 ID，每个上游账号 ID 最多被一个成员占用，暂停期间也保留占用。 |
+| testing | 10 | 可显式共享，隔离数据库和全部凭据。 |
+
+绑定模块默认生产策略。运行时务必为后端和入口显式设置同一 FAMILY_PROFILE。配置模板见 config。显式模式缺少数据库及渠道密钥时后端拒绝启动。生产后端还必须单独提供非空的 AISTUDIO_WEB_PASSWORD。用量库使用 SQLite WAL，在线备份请参照部署清单。原上游应用的无家庭配置启动路径仅供开发。已标记的库不能切换模式；正式实例拒绝接管未标记的旧库。
+
+生产依赖全新 New API 实例，第一个用户为角色 100 的 ID 1。普通成员显示名可由运行目录外的 FAMILY_MEMBER_NAMES 指向 UTF-8 JSON 对象，键为实际用户 ID 字符串，值为显示名。缺省显示成员编号。成员本人页沿用 New API 显示名。域名填写小写完整域名，不带协议、端口或路径。
+
+## 目录与源码组装
+
+- backend 为新增的后端、Vue 组件、测试和额度模板。patches/4e2c.patch 为对固定上游已有文件的改动。relay 为独立 Node 入口和设备验证。new-api/version.lock 记录兼容基线。
+- 使用 Python 3.11+ 和 Git。准备包含 backend.lock 对应提交的本地上游仓库，传入 Git 工作目录。构建只读取该提交，忽略其工作区、环境变量文件及未提交内容。
+- 在本仓库根目录运行下列命令。输出目录必须不存在，重复组装可指定新的纯字母数字名称。
+
+~~~sh
+git clone --no-checkout https://github.com/DeconstructedCube/aistudio-api.git ../upstream
+python tools/assemble.py ../upstream --name build1
+~~~
+
+源文件生成在 .build/指定名称。维护时编辑跟踪文件，不直接编辑生成目录。还需要在组装后的 web 目录依 bun.lock 安装依赖并重新构建管理前端，上游预构建页面不含家庭组定制。使用上游 go.mod 和签名程序构建脚本准备目标平台的可执行文件。
+
+## 开发验证
+
+使用项目独立虚拟环境，安装组装目录声明的 Python 运行和测试依赖。运行命令前确认 PYTHONPATH 指向组装后的 src。在 Windows 排除只适用于 Linux 的 Termux 环境断言，在 Linux 执行完整套件。Node 入口使用 relay/family-device 的锁文件安装，测试只使用合成数据。
+
+~~~sh
+cd .build/build1
+python -m venv .venv
+. .venv/bin/activate
+python -m pip install -e ".[dev]"
+PYTHONPATH=src python -m pytest -q -p no:cacheprovider --tb=no
+ruff check src/aistudio_api/family src/aistudio_api/api/routes_family_admin.py tests/unit/test_production_profile.py tests/unit/conftest.py ../../tools
+cd web
+bun install --frozen-lockfile
+bun run lint
+bun run type-check
+bun run build
+cd ../../..
+npm ci --prefix relay/family-device
+node --test relay/tests/*.test.js
+~~~
+
+## 当前边界
+
+新部署请读[部件清单与手工部署顺序](docs/部署准备清单.md)。首次建库、绑定与生成渠道规则使用已有 Python 接口。公网和 SSH 换绑界面只操作已有绑定。请勿把未初始化的应用直接开放到公网。仅全新实例需要重新验收设备登记、账号隔离、签名程序及域名链路。既有实例禁止重复初始化。
+
+仅使用自己有权使用的账号。不要提交登录态、数据库、密钥或请求正文。发布前执行 `python tools/check_release.py`，并人工审阅公开内容。
+
+## 测试人员
+
+感谢三位参与日常试用、复现问题并反馈使用体验。
+
+| <img src="docs/testers/tester-1.png" width="88" alt="沉沉沉"> | <img src="docs/testers/tester-2.png" width="88" alt="鼠鼠"> | <img src="docs/testers/tester-3.png" width="88" alt="月言"> |
+| :---: | :---: | :---: |
+| 沉沉沉 | 鼠鼠 | 月言 |
+
+## 许可与致谢
+
+社区版自有代码与文档采用 [MIT](LICENSE) 许可。测试人员头像仅用于署名展示，未纳入代码许可。上游项目和外部服务的许可与致谢见[第三方说明](THIRD_PARTY_NOTICES.md)。

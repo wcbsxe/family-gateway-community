@@ -1,0 +1,60 @@
+"""Synthetic tests for the public source boundary."""
+
+import unittest
+import zipfile
+from io import BytesIO
+
+from check_release import check_text, detect, permitted, verify_zip
+
+
+class ReleaseTests(unittest.TestCase):
+    def test_paths(self):
+        for name in (
+            "docs/test.md",
+            "config/testing.env.example",
+            "tools/check_release.py",
+        ):
+            self.assertTrue(permitted(name))
+        for name in (
+            "docs/../test.md",
+            ".local/test.py",
+            "relay/.env",
+            "relay/config.json",
+            "backend/accounts/test.py",
+            "docs/screenshot.png",
+            "docs/private/key.md",
+        ):
+            self.assertFalse(permitted(name))
+
+    def test_patterns(self):
+        for value in (
+            "sk-" + "a" * 26,
+            "SECRET=" + "b" * 24,
+            "SID=" + "c" * 14,
+            "person@" + "mail.test",
+            "8.8." + "8.8",
+            "Bearer " + "x" * 22,
+        ):
+            self.assertIsNotNone(detect(value))
+        self.assertIsNone(detect("127.0.0.1 admin@example.org"))
+        self.assertIsNotNone(detect("LOCAL-ONLY", ["local-only"]))
+
+    def test_binary(self):
+        with self.assertRaises(ValueError):
+            check_text("docs/doc.md", b"test\x00", [])
+        with self.assertRaises(ValueError):
+            check_text("docs/testers/tester-1.png", b"new", [])
+
+    def test_zip(self):
+        data = BytesIO()
+        with zipfile.ZipFile(data, "w") as z:
+            z.writestr("family-gateway-community/LICENSE", b"example")
+        verify_zip(data, {"LICENSE": b"example"})
+        with self.assertRaises(ValueError):
+            verify_zip(data, {"LICENSE": b"changed"})
+        with self.assertRaises(ValueError):
+            verify_zip(data, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

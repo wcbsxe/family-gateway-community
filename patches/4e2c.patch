@@ -1,0 +1,1358 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index b398e9a..1dd8a50 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -9,7 +9,7 @@ description = "Gemini-compatible API wrapper for Google AI Studio"
+ readme = "README.md"
+ requires-python = ">=3.11"
+ dependencies = [
+-  "fastapi>=0.115.0",
++  "fastapi>=0.118.0",
+   "httpx[http2,socks]>=0.28.0",
+   "pydantic==2.12.5",
+   "uvicorn>=0.30.0",
+diff --git a/requirements.txt b/requirements.txt
+index 8aac1eb..a602b8e 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1,4 +1,4 @@
+-fastapi>=0.115.0
++fastapi>=0.118.0
+ httpx[http2,socks]>=0.28.0
+ pydantic==2.12.5
+ uvicorn>=0.30.0
+diff --git a/src/aistudio_api/api/app.py b/src/aistudio_api/api/app.py
+index 3cf7f62..944ca02 100644
+--- a/src/aistudio_api/api/app.py
++++ b/src/aistudio_api/api/app.py
+@@ -22,6 +22,7 @@ from aistudio_api.application.background_tasks import (
+ )
+ from aistudio_api.application.error_classifier import classify_gemini_error_payload
+ from aistudio_api.config import settings
++from aistudio_api.family.sessions import bind_request, configured_family
+ from aistudio_api.infrastructure.account import account_store as account_store_mod
+ from aistudio_api.infrastructure.config import get_configured_logging_settings
+ from aistudio_api.infrastructure.gateway.client import AIStudioClient
+@@ -39,6 +40,8 @@ from .middlewares import (
+     spa_navigation_middleware as _spa_navigation_middleware,
+ )
+ from .routes_accounts import router as accounts_router
++from .routes_family import router as family_router
++from .routes_family_admin import router as family_admin_router
+ from .routes_gemini import router as gemini_router
+ from .routes_live import router as live_router
+ from .routes_models import router as models_router
+@@ -63,6 +66,7 @@ async def lifespan(_app: FastAPI):
+     account_store = account_store_mod.AccountStore()
+     account_service = account_service_mod.AccountService(account_store)
+     runtime_state.account_service = account_service
++    _app.state.family = configured_family(account_service)
+ 
+     rotator = account_rotator.init_rotator(account_store)
+     runtime_state.rotator = rotator
+@@ -113,6 +117,9 @@ async def lifespan(_app: FastAPI):
+     runtime_state.save_stats()
+     if rotator is not None and callable(getattr(rotator, "save_state", None)):
+         rotator.save_state()
++    if _app.state.family is not None:
++        await _app.state.family.close()
++        _app.state.family = None
+     if client:
+         try:
+             await client.close()
+@@ -133,7 +140,11 @@ app.include_router(
+     accounts_router, prefix="/api", dependencies=[Depends(require_web_auth)]
+ )
+ app.include_router(accounts_router, dependencies=[Depends(require_web_auth)])
+-app.include_router(gemini_router, dependencies=[Depends(require_api_key)])
++app.include_router(family_router)
++app.include_router(family_admin_router, dependencies=[Depends(require_web_auth)])
++app.include_router(
++    gemini_router, dependencies=[Depends(require_api_key), Depends(bind_request)]
++)
+ app.include_router(models_router, dependencies=[Depends(require_api_key)])
+ app.include_router(live_router)
+ 
+diff --git a/src/aistudio_api/api/dependencies.py b/src/aistudio_api/api/dependencies.py
+index dc3a071..5465d15 100644
+--- a/src/aistudio_api/api/dependencies.py
++++ b/src/aistudio_api/api/dependencies.py
+@@ -7,6 +7,7 @@ import secrets
+ from fastapi import HTTPException, Request
+ 
+ from aistudio_api.config import settings
++from aistudio_api.family.sessions import current
+ from aistudio_api.infrastructure.gateway.client import AIStudioClient
+ from aistudio_api.infrastructure.utils.logger import get_logger
+ 
+@@ -115,6 +116,8 @@ def require_api_key(request: Request) -> None:
+ 
+ 
+ def get_client() -> AIStudioClient:
++    if route := current.get():
++        return route.client
+     if runtime_state.client is None:
+         logger.error("客户端未初始化，无法处理请求")
+         raise HTTPException(
+diff --git a/src/aistudio_api/api/middlewares.py b/src/aistudio_api/api/middlewares.py
+index 50926cf..0da0d22 100644
+--- a/src/aistudio_api/api/middlewares.py
++++ b/src/aistudio_api/api/middlewares.py
+@@ -35,8 +35,9 @@ async def logging_and_dump_middleware(request: Request, call_next):
+     path = request.url.path
+     log_path = safe_log_path(path)
+     is_static = path.startswith(("/static", "/assets")) or path in ("/favicon.ico",)
+-    console_dump = is_dump_requests_enabled() and not is_static
+-    file_dump = is_dump_to_file_enabled() and not is_static
++    allow_dump = not is_static and getattr(request.app.state, "family", None) is None
++    console_dump = allow_dump and is_dump_requests_enabled()
++    file_dump = allow_dump and is_dump_to_file_enabled()
+     dump_enabled = console_dump or file_dump
+ 
+     req_id = ""
+diff --git a/src/aistudio_api/api/responses.py b/src/aistudio_api/api/responses.py
+index 160ba33..fbf19fd 100644
+--- a/src/aistudio_api/api/responses.py
++++ b/src/aistudio_api/api/responses.py
+@@ -47,11 +47,12 @@ def to_gemini_usage_metadata(
+     completion_tokens = _coerce_usage_int(usage.get("completion_tokens"))
+     if completion_tokens == 0:
+         completion_tokens = visible_tokens + reasoning_tokens
+-    candidates_tokens = completion_tokens
++    # Internal completion includes thoughts. Gemini reports them separately.
++    candidates_tokens = max(completion_tokens - reasoning_tokens, 0)
+     prompt_tokens = _coerce_usage_int(usage.get("prompt_tokens"))
+     total_tokens = _coerce_usage_int(usage.get("total_tokens"))
+-    if total_tokens == 0 and (prompt_tokens or candidates_tokens):
+-        total_tokens = prompt_tokens + candidates_tokens
++    if total_tokens == 0:
++        total_tokens = prompt_tokens + completion_tokens
+     raw_cached = usage.get("cached_tokens")
+     cached_tokens = (
+         _coerce_usage_int(raw_cached)
+diff --git a/src/aistudio_api/api/routes_gemini.py b/src/aistudio_api/api/routes_gemini.py
+index f9357c8..248a249 100644
+--- a/src/aistudio_api/api/routes_gemini.py
++++ b/src/aistudio_api/api/routes_gemini.py
+@@ -28,6 +28,7 @@ from aistudio_api.application.media_operations import (
+     operation_store,
+ )
+ from aistudio_api.domain.errors import RequestError
++from aistudio_api.family.sessions import current
+ from aistudio_api.infrastructure.gateway.client import AIStudioClient
+ from aistudio_api.infrastructure.utils.logger import get_logger
+ 
+@@ -45,6 +46,8 @@ router = APIRouter()
+ def _expand_cached_request(
+     req: GeminiGenerateContentRequest,
+ ) -> tuple[GeminiGenerateContentRequest, int | None]:
++    if current.get() and req.cachedContent:
++        raise HTTPException(403, detail="家庭组暂不支持跨请求引用缓存资源")
+     try:
+         return cached_content_store.expand_into_request(req)
+     except LookupError as exc:
+diff --git a/src/aistudio_api/api/routes_live.py b/src/aistudio_api/api/routes_live.py
+index 38e1652..5534720 100644
+--- a/src/aistudio_api/api/routes_live.py
++++ b/src/aistudio_api/api/routes_live.py
+@@ -258,6 +258,9 @@ class WebChannelBidiBridge:
+ )
+ async def bidi_generate_content_ws(websocket: WebSocket, version: str) -> None:
+     """Gemini Live BidiGenerateContent WebSocket proxy."""
++    if getattr(websocket.app.state, "family", None) is not None:
++        await websocket.close(code=1008, reason="Family routing unavailable for Live")
++        return
+     if not _check_ws_api_key(websocket):
+         await websocket.close(code=1008, reason="Unauthorized API key")
+         return
+diff --git a/src/aistudio_api/api/schemas.py b/src/aistudio_api/api/schemas.py
+index f3a639f..ba970d4 100644
+--- a/src/aistudio_api/api/schemas.py
++++ b/src/aistudio_api/api/schemas.py
+@@ -271,6 +271,7 @@ class GeminiSafetySetting(BaseModel):
+ 
+ 
+ class GeminiGenerateContentRequest(BaseModel):
++    familyComplete: bool = False
+     contents: list[GeminiContent]
+     systemInstruction: GeminiContent | None = Field(
+         default=None,
+diff --git a/src/aistudio_api/api/sse.py b/src/aistudio_api/api/sse.py
+index 8cef2d6..0f37fe3 100644
+--- a/src/aistudio_api/api/sse.py
++++ b/src/aistudio_api/api/sse.py
+@@ -225,20 +225,17 @@ async def iter_events_with_keepalive(
+         while True:
+             if next_task is None:
+                 next_task = asyncio.create_task(_next_event())
+-            try:
+-                item = await asyncio.wait_for(
+-                    asyncio.shield(next_task), timeout=interval
+-                )
+-                next_task = None
+-                yield item
+-            except TimeoutError:
+-                if next_task.done():
+-                    next_task = None
+-                    raise
++            # A heartbeat timeout must not discard an event completing on the same tick.
++            done, _ = await asyncio.wait({next_task}, timeout=interval)
++            if not done:
+                 yield ("_keepalive", None)
++                continue
++            try:
++                item = next_task.result()
+             except StopAsyncIteration:
+-                next_task = None
+                 break
++            next_task = None
++            yield item
+     finally:
+         if next_task is not None:
+             if not next_task.done():
+diff --git a/src/aistudio_api/application/account_orchestrator.py b/src/aistudio_api/application/account_orchestrator.py
+index de95330..a50e611 100644
+--- a/src/aistudio_api/application/account_orchestrator.py
++++ b/src/aistudio_api/application/account_orchestrator.py
+@@ -3,10 +3,13 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import math
+ import time
++from datetime import datetime, timedelta, timezone
+ 
+ from aistudio_api.api.state import runtime_state
+ from aistudio_api.domain.errors import QuotaErrorInfo
++from aistudio_api.family.sessions import current as family_route
+ from aistudio_api.infrastructure.gateway.session import GatewaySession, SessionContext
+ from aistudio_api.infrastructure.utils.logger import get_logger
+ 
+@@ -150,6 +153,8 @@ async def try_switch_account(
+ ) -> bool:
+     """尝试切换到下一个对目标 model 可用的账号。防止并发级联切号。"""
+     global _last_switch_time
++    if family_route.get() is not None:
++        return False
+     entry_time = time.time()
+ 
+     from aistudio_api.infrastructure.account.cookie_parser import normalize_benefit_tier
+@@ -461,6 +466,22 @@ def _raise_no_available_account_error(
+     raise HTTPException(503, detail="No available accounts for this request.")
+ 
+ 
++def quota_message(model: str | None, wait: float, unit: str, dimension: str) -> str:
++    reason = "当前额度受限"
++    if unit == "day":
++        label = {"request": "请求次数", "token": " Token 额度"}.get(dimension, "额度")
++        reason = f"每日{label}已用尽"
++    elif unit == "minute":
++        reason = "短时间内请求过多"
++    message = f"{model or '当前模型'} {reason}。"
++    if wait > 0:
++        seconds = math.ceil(wait)
++        retry = datetime.fromtimestamp(time.time() + seconds, timezone(timedelta(hours=8)))
++        duration = f"{seconds} 秒" if seconds < 60 else f"{math.ceil(seconds / 60)} 分钟"
++        message += f"预计北京时间 {retry:%m-%d %H:%M:%S} 可重试（约 {duration}后）。"
++    return message
++
++
+ async def ensure_active_account(
+     attempt: int, model: str | None = None
+ ) -> SessionContext | None:
+@@ -469,8 +490,30 @@ async def ensure_active_account(
+ 
+     account_svc = runtime_state.account_service
+     rotator = runtime_state.rotator
+-    current = account_svc.get_active_account() if account_svc else None
+     req_tier, req_tiers, allowed_tiers = _resolve_model_tier_constraints(model)
++    if route := family_route.get():
++        from fastapi import HTTPException
++
++        ctx = route.checked_context(account_svc)
++        if allowed_tiers and normalize_benefit_tier(ctx.tier).lower() not in allowed_tiers:
++            raise HTTPException(403, f"绑定账号不满足模型的 {req_tier} 订阅要求")
++        aid = route.binding.account
++        if rotator and not rotator.is_account_available(aid, model=model):
++            stats = rotator.get_account_stats(aid)
++            if stats and stats.session_expired:
++                raise HTTPException(503, "Google 登录已失效，请重新登录并联系管理员更新授权。本次尝试未发送至上游。")
++            if stats:
++                wait = stats.get_cooldown_remaining(model)
++                if wait > 0:
++                    raise HTTPException(
++                        429,
++                        quota_message(model, wait, *stats.cooldown_reason(model))
++                        + "本次尝试已在网关拦截，未发送至上游。",
++                        headers={"Retry-After": str(math.ceil(wait))},
++                    )
++            raise HTTPException(503, "绑定账号暂不可用，请联系管理员")
++        return ctx
++    current = account_svc.get_active_account() if account_svc else None
+ 
+     # 核心拦截：检测目标模型是否为 Paid 模型且当前账号层级不满足要求
+     if allowed_tiers:
+@@ -563,6 +606,8 @@ def record_rotator_event(
+     if not rotator:
+         return
+     account_service = runtime_state.account_service
++    if route := family_route.get():
++        account_id = route.binding.account
+     if account_id is not None:
+         if not account_id or (
+             account_service is not None
+diff --git a/src/aistudio_api/application/account_rotator.py b/src/aistudio_api/application/account_rotator.py
+index 9a312f4..2dea9a0 100644
+--- a/src/aistudio_api/application/account_rotator.py
++++ b/src/aistudio_api/application/account_rotator.py
+@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
+ 
+ from aistudio_api.config import resolve_rotator_state_file, settings
+ from aistudio_api.domain.errors import QuotaErrorInfo
++from aistudio_api.family.usage import current_usage
+ from aistudio_api.infrastructure.config import (
+     get_configured_rotator_settings,
+     normalize_model_name,
+@@ -82,6 +83,7 @@ class AccountModelDailyStats:
+     last_used: float = 0.0
+     cooldown_until: float = 0.0
+     drip_mode: bool = False
++    last_limit_at: float = 0.0
+     last_limit_metric: str = ""
+     last_limit_value: int | None = None
+     last_limit_unit: str = ""
+@@ -118,6 +120,7 @@ class AccountModelDailyStats:
+             last_used=_as_float(data.get("last_used")),
+             cooldown_until=_as_float(data.get("cooldown_until")),
+             drip_mode=bool(data.get("drip_mode")),
++            last_limit_at=_as_float(data.get("last_limit_at")),
+             last_limit_metric=str(data.get("last_limit_metric") or ""),
+             last_limit_value=_as_int(data["last_limit_value"])
+             if data.get("last_limit_value") is not None
+@@ -198,6 +201,7 @@ class AccountStats:
+                     preserved[m_key] = AccountModelDailyStats(
+                         cooldown_until=m_stats.cooldown_until,
+                         drip_mode=m_stats.drip_mode,
++                        last_limit_at=m_stats.last_limit_at or m_stats.last_used,
+                         last_limit_metric=m_stats.last_limit_metric,
+                         last_limit_value=m_stats.last_limit_value,
+                         last_limit_unit=m_stats.last_limit_unit,
+@@ -253,6 +257,19 @@ class AccountStats:
+                     return False
+ 
+         return True
++    def cooldown_reason(self, model: str | None) -> tuple[str, str]:
++        """取当前阻塞此模型最久的额度池，包含账号全局冷却。"""
++        now = time.time()
++        keys = ("general", *self._quota_siblings(model))
++        active = max(
++            (self.daily_models[k] for k in keys if k in self.daily_models),
++            key=lambda entry: entry.cooldown_until,
++            default=None,
++        )
++        if active and active.cooldown_until > now:
++            return active.last_limit_unit, active.last_limit_dimension
++        return "", ""
++
+     def get_cooldown_remaining(self, model: str | None = None) -> float:
+         """获取距离配额刷新的剩余秒数。"""
+         now = time.time()
+@@ -292,20 +309,17 @@ class AccountStats:
+         m_stats.requests += 1
+         m_stats.success += 1
+         m_stats.last_used = now
+-        m_stats.cooldown_until = 0.0
+-        m_stats.last_limit_reason = ""
+-        m_stats.last_limit_retry_after = None
+-        if not m_stats.drip_mode:
+-            m_stats.rate_limited = 0
+-        if model:
+-            for key in self._quota_siblings(model):
+-                sib_stats = self.daily_models.get(key)
+-                if sib_stats is not None:
+-                    sib_stats.cooldown_until = 0.0
+-                    sib_stats.last_limit_reason = ""
+-                    sib_stats.last_limit_retry_after = None
+-                    if not sib_stats.drip_mode:
+-                        sib_stats.rate_limited = 0
++        # A success can arrive from a request dispatched before a daily 429.
++        # Keep the live deadline for both this model and its quota siblings.
++        for key in {normalize_model_key(model) or "general", *self._quota_siblings(model)}:
++            entry = self.daily_models.get(key)
++            if entry is None or (entry.last_limit_unit == "day" and entry.cooldown_until > now):
++                continue
++            entry.cooldown_until = 0.0
++            entry.last_limit_reason = ""
++            entry.last_limit_retry_after = None
++            if not entry.drip_mode:
++                entry.rate_limited = 0
+ 
+         if usage:
+             pt = int(str(usage.get("prompt_tokens") or 0))
+@@ -344,12 +358,16 @@ class AccountStats:
+         m_stats.requests += 1
+         m_stats.rate_limited += 1
+         m_stats.last_used = now
++        m_stats.last_limit_at = now
++        m_stats.last_limit_retry_after = None
++        m_stats.last_limit_unit = "day" if daily else ""
++        m_stats.last_limit_dimension = ""
+         if quota_info is not None:
+             if quota_info.metric:
+                 m_stats.last_limit_metric = quota_info.metric
+             if quota_info.limit is not None:
+                 m_stats.last_limit_value = quota_info.limit
+-            if quota_info.unit:
++            if quota_info.unit and quota_info.unit != "unknown":
+                 m_stats.last_limit_unit = quota_info.unit
+             if quota_info.dimension and quota_info.dimension != "unknown":
+                 m_stats.last_limit_dimension = quota_info.dimension
+@@ -378,6 +396,8 @@ class AccountStats:
+             else None
+         )
+         effective_daily = daily or (quota_info is not None and quota_info.is_daily)
++        if effective_daily:
++            m_stats.last_limit_unit = "day"
+         if explicit_retry is not None and (
+             effective_daily
+             or explicit_retry > 120.0
+@@ -420,6 +440,11 @@ class AccountStats:
+                 cooldown_duration = cd_drip
+             effective_cooldown = min(cooldown_duration, max(1.0, cooldown_seconds))
+         m_stats.cooldown_until = now + effective_cooldown
++        if effective_daily and (usage := current_usage.get()):
++            usage.daily_limit(
++                m_stats.last_limit_dimension, target_key == "general", m_stats.cooldown_until
++            )
++
+     def record_error(self, model: str | None = None) -> None:
+         now = time.time()
+         self.total_requests += 1
+diff --git a/src/aistudio_api/application/api_service_gemini.py b/src/aistudio_api/application/api_service_gemini.py
+index cdab782..e2cf89d 100644
+--- a/src/aistudio_api/application/api_service_gemini.py
++++ b/src/aistudio_api/application/api_service_gemini.py
+@@ -5,10 +5,11 @@ from __future__ import annotations
+ import asyncio
+ import json
+ import time
+-from contextlib import aclosing
++from contextlib import AsyncExitStack, aclosing
+ 
+ from fastapi import HTTPException
+-from fastapi.responses import StreamingResponse
++from fastapi.responses import JSONResponse, StreamingResponse
++from starlette.types import Send
+ 
+ from aistudio_api.api.response_models import (
+     GeminiCandidateResponse,
+@@ -34,6 +35,7 @@ from aistudio_api.api.sse import (
+     iter_events_with_keepalive,
+ )
+ from aistudio_api.api.state import runtime_state
++from aistudio_api.application import response_wrapper as wrapper
+ from aistudio_api.application.account_orchestrator import (
+     MAX_RETRIES,
+     ensure_active_account,
+@@ -66,8 +68,14 @@ from aistudio_api.domain.errors import (
+     TransportError,
+ )
+ from aistudio_api.domain.models import ThoughtSignatureEvent
++from aistudio_api.family.request_guard import RequestGuard, limits_for
++from aistudio_api.family.usage import current_usage
+ from aistudio_api.infrastructure.config import is_gemini4_model
+ from aistudio_api.infrastructure.gateway.client import AIStudioClient
++from aistudio_api.infrastructure.gateway.schema_encoder import (
++    ToolSchemaError,
++    encode_function_declaration_to_wire,
++)
+ from aistudio_api.infrastructure.gateway.session import SessionContext
+ from aistudio_api.infrastructure.gateway.wire_parser import (
+     is_terminal_wire_finish_reason,
+@@ -115,6 +123,7 @@ async def _do_generate_content(
+     model_path: str,
+     req: GeminiGenerateContentRequest,
+     client: AIStudioClient,
++    mode: wrapper.Mode = "native",
+ ) -> GeminiGenerateContentResponse:
+     last_error: Exception | None = None
+     auth_manager = Auth403RetryManager()
+@@ -162,6 +171,11 @@ async def _do_generate_content(
+             auth_manager.current_prepared = None
+ 
+             raw_fr = output.candidates[0].finish_reason if output.candidates else None
++            cand = output.candidates[0] if output.candidates else None
++            parts = cand.parts if cand else []
++            if mode != "native" or current_usage.get():
++                parts = wrapper.complete_parts(parts, raw_fr, mode)
++                wrapper.mark_result(raw_fr)
+             if is_gemini4_model(
+                 normalized.model
+             ) and not is_terminal_wire_finish_reason(raw_fr):
+@@ -202,13 +216,12 @@ async def _do_generate_content(
+                 pt,
+                 ct,
+             )
+-            cand = output.candidates[0] if output.candidates else None
+             return GeminiGenerateContentResponse(
+                 candidates=[
+                     GeminiCandidateResponse(
+                         content=GeminiContentResponse(
+                             parts=to_gemini_parts(
+-                                cand.parts if cand else [],
++                                parts,
+                                 function_name_map=normalized.function_name_map,
+                             ),
+                         ),
+@@ -220,9 +233,11 @@ async def _do_generate_content(
+                 modelVersion=normalized.model,
+                 responseId=output.response_id or None,
+             )
++        except wrapper.DeliveryError:
++            raise
+         except Exception as exc:
+             last_error = exc
+-            if isinstance(exc, AuthError) and not isinstance(
++            if mode == "native" and isinstance(exc, AuthError) and not isinstance(
+                 exc,
+                 (
+                     SessionExpiredError,
+@@ -247,6 +262,7 @@ async def _do_generate_content(
+                 model_path=model_path,
+                 normalized_model=normalized.model if normalized else None,
+                 request_ctx=request_ctx,
++                has_yielded_data=mode != "native",
+                 endpoint="generateContent",
+                 stream=False,
+                 duration_ms=(time.perf_counter() - attempt_start) * 1000,
+@@ -269,11 +285,38 @@ async def handle_gemini_generate_content(
+     *,
+     stream: bool,
+ ):
++    # Reject invalid tools before opening SSE or acquiring an upstream account.
++    for tool in req.tools or ():
++        for index, declaration in enumerate(tool.functionDeclarations or ()):
++            try:
++                encode_function_declaration_to_wire(declaration)
++            except ToolSchemaError as exc:
++                logger.warning("tool_schema_invalid declaration=%d", index)
++                raise HTTPException(
++                    400, detail=f"functionDeclarations[{index}] {exc}"
++                ) from exc
++            except ValueError as exc:
++                raise HTTPException(
++                    400, detail=f"functionDeclarations[{index}] 工具定义无效"
++                ) from exc
++    guard = None
++    if usage_record := current_usage.get():
++        usage_record.start(model_path, stream, req.familyComplete)
++    req, mode = wrapper.prepare(req, model_path)
++    if usage_record:
++        guard = RequestGuard(limits_for(req), stream=stream, buffered=mode != "native")
+     if stream:
+         return _build_gemini_streaming_response(
+-            client=client, req=req, model_path=model_path
++            client=client, req=req, model_path=model_path, mode=mode, guard=guard
+         )
+-    gen_task = asyncio.create_task(_do_generate_content(model_path, req, client))
++
++    async def generate():
++        if guard is None:
++            return await _do_generate_content(model_path, req, client, mode)
++        async with guard.watch():
++            return await _do_generate_content(model_path, req, client, mode)
++
++    gen_task = asyncio.create_task(generate())
+     try:
+         return await asyncio.wait_for(asyncio.shield(gen_task), timeout=10.0)
+     except asyncio.CancelledError:
+@@ -317,11 +360,64 @@ async def handle_gemini_generate_content(
+         )
+ 
+ 
++class _GeminiStreamResponse(RequestStreamingResponse):
++    """New API drops Gemini errors inside a 200 stream. Check the first event only."""
++
++    async def stream_response(self, send: Send) -> None:
++        first = await anext(self._iterator, None)
++        if isinstance(first, str) and first.startswith('data: {"error":'):
++            payload = json.loads(first[6:])
++            status = payload["error"].get("code")
++            if isinstance(status, int) and 400 <= status < 600:
++                response = JSONResponse(payload, status_code=status)
++                await send(
++                    {
++                        "type": "http.response.start",
++                        "status": status,
++                        "headers": response.raw_headers,
++                    }
++                )
++                await send({"type": "http.response.body", "body": response.body})
++                return
++
++        async def replay():
++            if first is not None:
++                yield first
++            async for event in self._iterator:
++                yield event
++
++        self.body_iterator = replay()
++        await super().stream_response(send)
++
++
++async def _guarded_stream(source, guard: RequestGuard):
++    async with aclosing(source):
++        try:
++            while True:
++                async with guard.watch():
++                    chunk = await anext(source, None)
++                if chunk is None:
++                    return
++                yield chunk
++        except (asyncio.CancelledError, GeneratorExit):
++            usage = current_usage.get()
++            if usage and usage.pending and usage.outcome == "unknown":
++                usage.outcome = "stream_interrupted"
++            raise
++        except HTTPException as exc:
++            usage = current_usage.get()
++            if usage and usage.pending and usage.outcome == "unknown":
++                usage.outcome = "timeout" if exc.status_code == 504 else "error"
++            yield format_sse_error(exc)
++
++
+ def _build_gemini_streaming_response(
+     *,
+     client: AIStudioClient,
+     req: GeminiGenerateContentRequest,
+     model_path: str,
++    mode: wrapper.Mode = "native",
++    guard: RequestGuard | None = None,
+ ) -> StreamingResponse:
+     async def stream_with_retries():
+         normalized = None
+@@ -380,20 +476,32 @@ def _build_gemini_streaming_response(
+                     )
+                     request_ctx = prepared.ctx or effective_ctx
+                     auth_manager.current_prepared = prepared
++                    if mode != "native":
++                        prepared.strict_finish = True
+                     async with aclosing(
+                         client.stream_generate_content(
+                             model=normalized.model, prepared=prepared
+                         )
+-                    ) as events:
+-                        async for event_type, text in iter_events_with_keepalive(
+-                            events
+-                        ):
++                    ) as events, AsyncExitStack() as cleanup:
++                        delivery = (
++                            wrapper.complete_events(events, mode)
++                            if mode != "native" or current_usage.get() is not None
++                            else events
++                        )
++                        ticks = iter_events_with_keepalive(delivery)
++                        # 在关闭原始上游前，先回收心跳期间仍在等待的读取任务。
++                        cleanup.push_async_callback(ticks.aclose)
++                        async for event_type, text in ticks:
+                             if event_type == "_keepalive":
+-                                yield ": keepalive\n\n"
++                                # New API pings its client before receiving headers. Sending
++                                # our own 200 here would hide subsequent Gemini errors.
++                                if mode == "native":
++                                    yield ": keepalive\n\n"
+                                 continue
+                             if event_type == "usage":
+                                 final_usage = text if isinstance(text, dict) else None
+                             elif event_type == "finish_reason":
++                                wrapper.check_finish(text)
+                                 if is_terminal_wire_finish_reason(text):
+                                     saw_terminal_finish_reason = True
+                                     final_finish_reason = (
+@@ -500,6 +608,8 @@ def _build_gemini_streaming_response(
+                     auth_manager.current_prepared = None
+                     stream_completed = True
+                     break
++                except wrapper.DeliveryError:
++                    raise
+                 except Exception as exc:
+                     last_stream_error = exc
+                     if (
+@@ -512,7 +622,7 @@ def _build_gemini_streaming_response(
+                                 AccountRestrictedError,
+                             ),
+                         )
+-                        and not has_yielded_data
++                        and mode == "native" and not has_yielded_data
+                     ):
+                         target_m = normalized.model if normalized else model_path
+                         if await auth_manager.handle_403(
+@@ -532,7 +642,8 @@ def _build_gemini_streaming_response(
+                         model_path=model_path,
+                         normalized_model=normalized.model if normalized else None,
+                         request_ctx=request_ctx,
+-                        has_yielded_data=has_yielded_data,
++                        # Buffered data can already have incurred usage. Do not replay.
++                        has_yielded_data=has_yielded_data or mode != "native",
+                         endpoint="streamGenerateContent",
+                         stream=True,
+                         duration_ms=(time.perf_counter() - attempt_start) * 1000,
+@@ -545,6 +656,7 @@ def _build_gemini_streaming_response(
+ 
+             if not stream_completed and last_stream_error is not None:
+                 raise last_stream_error
++            wrapper.mark_result(final_finish_reason)
+             target_model = normalized.model if normalized else model_path
+             record_request_rotator_event(
+                 "success",
+@@ -590,12 +702,16 @@ def _build_gemini_streaming_response(
+                 response_id=latest_response_id,
+             )
+         except Exception as exc:
+-            logger.warning("流式生成异常: model=%s, error=%s", model_path, exc)
++            code, _, category = classify_gemini_error_payload(exc)
++            usage = current_usage.get()
++            if usage and usage.pending and usage.outcome == "unknown":
++                usage.outcome = "timeout" if code == 504 else "error"
++            logger.warning("stream_error status=%d category=%s", code, category)
+             yield format_sse_error(exc)
+ 
+-    return RequestStreamingResponse(
+-        stream_with_retries(),
+-        media_type="text/event-stream",
++    source = stream_with_retries()
++    return _GeminiStreamResponse(
++        _guarded_stream(source, guard) if guard else source, media_type="text/event-stream"
+     )
+ 
+ 
+diff --git a/src/aistudio_api/application/retry_executor.py b/src/aistudio_api/application/retry_executor.py
+index e06ef9c..7d7d6ca 100644
+--- a/src/aistudio_api/application/retry_executor.py
++++ b/src/aistudio_api/application/retry_executor.py
+@@ -37,6 +37,9 @@ from aistudio_api.domain.errors import (
+     is_transport_error,
+     parse_quota_error_info,
+ )
++from aistudio_api.family.request_guard import current_guard
++from aistudio_api.family.sessions import current as family_route
++from aistudio_api.family.usage import current_usage
+ from aistudio_api.infrastructure.account import cookie_parser
+ from aistudio_api.infrastructure.account.account_store import AccountMeta
+ from aistudio_api.infrastructure.gateway.client import (
+@@ -87,6 +90,8 @@ def request_account(
+             getattr(acc, "auth_user", None) if acc else request_ctx.auth_user,
+         )
+         return acc, account_id
++    if route := family_route.get():
++        return account_svc.get_account(route.binding.account), route.binding.account
+     account = account_svc.get_active_account()
+     if account is not None:
+         set_current_request_account(
+@@ -469,6 +474,12 @@ async def handle_attempt_exception(
+     """Handle per-attempt error classification and account switching."""
+     do_switch = switch_account or account_orchestrator.try_switch_account
+     target_model = normalized_model or model_path
++    usage = current_usage.get()
++    guard = current_guard.get()
++    timed_out = isinstance(exc, RequestError) and exc.status == 504
++    if (guard and guard.seen) or (usage and usage.seq and (is_transport_error(exc) or timed_out)):
++        # 已派发时无法证明上游没有计量，避免自动重放整个上下文。
++        has_yielded_data = True
+     if isinstance(exc, StaleSessionError):
+         if not has_yielded_data:
+             logger.info("请求凭据代际已更新，重新准备请求: model=%s", target_model)
+@@ -529,11 +540,9 @@ async def handle_attempt_exception(
+                     if not is_request_generation_current(request_ctx):
+                         return True
+                     if alive and hasattr(account_svc, "rotate_account_cookies"):
+-                        session = (
+-                            runtime_state.client.session
+-                            if runtime_state.client
+-                            else None
+-                        )
++                        route = family_route.get()
++                        gateway = route.client if route else runtime_state.client
++                        session = gateway.session if gateway else None
+                         rot_res = await account_svc.rotate_account_cookies(
+                             active_acc.id, session, respect_backoff=True
+                         )
+@@ -779,6 +788,11 @@ async def handle_attempt_exception(
+                 f"Rate limit exceeded{limit_hint} (HTTP 429, {retry_hint}): "
+                 f"{upstream_detail or 'upstream quota exhausted'}"
+             )
++        if family_route.get():
++            message = account_orchestrator.quota_message(
++                target_model, cooldown_remaining,
++                "day" if is_daily_msg else quota_info.unit, quota_info.dimension,
++            )
+         logger.warning(
+             "模型 %s 所有账号均在冷却中 (cooldown_remaining=%ds, daily_quota=%s)",
+             target_model,
+diff --git a/src/aistudio_api/infrastructure/gateway/client.py b/src/aistudio_api/infrastructure/gateway/client.py
+index bd5e46b..e0e9a78 100644
+--- a/src/aistudio_api/infrastructure/gateway/client.py
++++ b/src/aistudio_api/infrastructure/gateway/client.py
+@@ -16,6 +16,8 @@ from aistudio_api.domain.errors import (
+     is_login_redirect_payload,
+ )
+ from aistudio_api.domain.models import ModelOutput
++from aistudio_api.family.request_guard import current_guard
++from aistudio_api.family.usage import current_usage
+ from aistudio_api.infrastructure.gateway.auxiliary_parser import (
+     parse_count_tokens_response,
+     parse_decision_response,
+@@ -57,6 +59,7 @@ class PreparedRequest:
+     ctx: SessionContext | None = None
+     max_tokens: int | None = None
+     function_name_map: dict[str, str] | None = None
++    strict_finish: bool = False
+ 
+ class AIStudioClient:
+     def __init__(self):
+@@ -252,6 +255,9 @@ class AIStudioClient:
+         merged_output: ModelOutput | None = None
+ 
+         for continuation_round in range(MAX_CONTINUATION_ROUNDS + 1):
++            usage_record = current_usage.get()
++            if usage_record:
++                usage_record.round = continuation_round + 1
+             status, raw = await self._session.send_request(
+                 body=current_body,
+                 url=effective_prep.url,
+@@ -268,6 +274,18 @@ class AIStudioClient:
+             if is_html_payload(raw_text):
+                 raise TransportError("upstream returned HTML error page on HTTP 200")
+             output = parse_text_output(raw_text)
++            if (guard := current_guard.get()) and (output.text or output.candidates):
++                guard.progress()
++            if usage_record:
++                candidate = output.candidates[0] if output.candidates else None
++                if candidate:
++                    usage_record.observe(
++                        candidate.finish_reason, candidate.text.strip(), candidate.thinking,
++                        candidate.function_calls, candidate.images,
++                    )
++                    usage_record.outcome = "parsed"
++                usage_record.counts = output.usage or {}
++                usage_record.finish("reported")
+             if is_upstream_policy_block_text(output.text):
+                 raise RequestError(400, "Upstream prompt blocked by Google policy")
+             merged_output = merge_candidate_output(merged_output, output)
+diff --git a/src/aistudio_api/infrastructure/gateway/schema_encoder.py b/src/aistudio_api/infrastructure/gateway/schema_encoder.py
+index cacdecd..f52d1de 100644
+--- a/src/aistudio_api/infrastructure/gateway/schema_encoder.py
++++ b/src/aistudio_api/infrastructure/gateway/schema_encoder.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import hashlib
++import re
+ 
+ from .wire_spec import JspbArray, SchemaIndex
+ 
+@@ -314,6 +315,57 @@ def encode_schema_to_wire(
+     return wire.compact(max_index=SchemaIndex.PROPERTY_ORDERING)
+ 
+ 
++class ToolSchemaError(ValueError):
++    """A tool schema cannot be represented safely on the Gemini wire."""
++
++
++def _normalize_tool_schema(node: dict, path: str) -> dict:
++    """Restore nullable arrays, including New API's null -> {nullable: true}."""
++    node = node.copy()
++    for key in ("anyOf", "any_of", "oneOf", "one_of", "allOf", "all_of"):
++        branches = node.get(key)
++        if not isinstance(branches, list):
++            continue
++        branches = [
++            _normalize_tool_schema(b, path) if isinstance(b, dict) else b
++            for b in branches
++        ]
++        node[key] = branches
++        if key.startswith("all") or len(branches) != 2:
++            continue
++        for array, null in (branches, branches[::-1]):
++            if not isinstance(array, dict) or not isinstance(null, dict):
++                continue
++            if str(array.get("type")).lower() != "array":
++                continue
++            if str(null.get("type")).lower() != "null" and null != {"nullable": True}:
++                continue
++            if "items" in node or (
++                "type" in node and str(node["type"]).lower() != "array"
++            ):
++                continue
++            del node[key]
++            return {**array, **node, "nullable": True}
++    props = node.get("properties")
++    if isinstance(props, dict):
++        node["properties"] = {
++            name: _normalize_tool_schema(
++                prop, path + "." + (name if re.fullmatch(r"[\w-]{1,64}", name) else "?")
++            )
++            if isinstance(prop, dict)
++            else prop
++            for name, prop in props.items()
++        }
++    items = node.get("items")
++    if isinstance(items, dict) and items:
++        node["items"] = _normalize_tool_schema(items, path + "[]")
++    elif _resolve_schema_type_code(node)[1] == "array":
++        raise ToolSchemaError(
++            f"工具参数 {path} 缺少可用的数组元素定义 items，请检查 MCP 工具配置。"
++        )
++    return node
++
++
+ def encode_function_declaration_to_wire(
+     declaration: dict[str, object],
+     *,
+@@ -338,6 +390,9 @@ def encode_function_declaration_to_wire(
+         or declaration.get("parameters_schema")
+     )
+     if isinstance(parameters, dict):
++        parameters = _normalize_tool_schema(
++            _preprocess_schema(parameters), "parameters"
++        )
+         wire[2] = encode_schema_to_wire(parameters, include_required=True)
+     elif isinstance(parameters, list):
+         wire[2] = parameters
+diff --git a/src/aistudio_api/infrastructure/gateway/session.py b/src/aistudio_api/infrastructure/gateway/session.py
+index d91875b..6f63f26 100644
+--- a/src/aistudio_api/infrastructure/gateway/session.py
++++ b/src/aistudio_api/infrastructure/gateway/session.py
+@@ -331,6 +331,15 @@ class GatewaySession:
+             merge_header_case_insensitive(merged, str(name), str(value))
+         return merged
+ 
++    def _check_family_context(self, ctx: SessionContext) -> None:
++        from aistudio_api.api.state import runtime_state
++        from aistudio_api.family.sessions import current
++
++        if route := current.get():
++            expected = route.checked_context(runtime_state.account_service)
++            if self is not route.client.session or ctx is not expected:
++                raise RuntimeError("family request context mismatch")
++
+     async def send_request(
+         self,
+         *,
+@@ -342,6 +351,7 @@ class GatewaySession:
+         active_ctx = (
+             ctx if isinstance(ctx, SessionContext) else await self.ensure_ready()
+         )
++        self._check_family_context(active_ctx)
+         target_url = url or GENERATE_CONTENT_URL
+         req_headers = self.build_request_headers(
+             headers, auth_user=active_ctx.auth_user
+@@ -368,6 +378,7 @@ class GatewaySession:
+         active_ctx = (
+             ctx if isinstance(ctx, SessionContext) else await self.ensure_ready()
+         )
++        self._check_family_context(active_ctx)
+         target_url = url or GENERATE_CONTENT_URL
+         req_headers = self.build_request_headers(
+             headers, auth_user=active_ctx.auth_user
+diff --git a/src/aistudio_api/infrastructure/gateway/stream_parser.py b/src/aistudio_api/infrastructure/gateway/stream_parser.py
+index 2e710af..d716105 100644
+--- a/src/aistudio_api/infrastructure/gateway/stream_parser.py
++++ b/src/aistudio_api/infrastructure/gateway/stream_parser.py
+@@ -6,6 +6,7 @@ import json
+ import re
+ from collections.abc import Generator
+ 
++from aistudio_api.domain.errors import TransportError
+ from aistudio_api.infrastructure.gateway.wire_parser import (
+     WIRE_RESPONSE_ID_INDEX,
+     parse_chunk_usage,
+@@ -157,7 +158,8 @@ class IncrementalJSONStreamParser:
+     因此本状态机在深度到达 3 时标记分块起始，退回深度 2 时切出完整 chunk 并反序列化。
+     """
+ 
+-    def __init__(self) -> None:
++    def __init__(self, *, strict: bool = False) -> None:
++        self.strict = strict
+         self.buffer: str = ""
+         self.depth: int = 0
+         self.in_string: bool = False
+@@ -232,7 +234,10 @@ class IncrementalJSONStreamParser:
+                 self.depth -= 1
+                 if self.depth == 2 and self.chunk_start is not None:
+                     chunk_str = buf[self.chunk_start : pos + 1]
+-                    parsed = self._parse_chunk(chunk_str)
++                    try:
++                        parsed = json.loads(chunk_str) if self.strict else self._parse_chunk(chunk_str)
++                    except ValueError as exc:
++                        raise TransportError("Malformed JSON in buffered stream") from exc
+                     self.chunk_start = None
+                     pos += 1
+                     if pos >= 65536:
+diff --git a/src/aistudio_api/infrastructure/gateway/streaming.py b/src/aistudio_api/infrastructure/gateway/streaming.py
+index 1e37059..2154492 100644
+--- a/src/aistudio_api/infrastructure/gateway/streaming.py
++++ b/src/aistudio_api/infrastructure/gateway/streaming.py
+@@ -3,6 +3,9 @@
+ from __future__ import annotations
+ 
+ import codecs
++import logging
++import secrets
++import time
+ from collections.abc import AsyncGenerator
+ from contextlib import aclosing
+ 
+@@ -15,6 +18,8 @@ from aistudio_api.domain.errors import (
+     is_login_redirect_payload,
+ )
+ from aistudio_api.domain.models import ThoughtSignatureEvent
++from aistudio_api.family.request_guard import current_guard
++from aistudio_api.family.usage import current_usage
+ from aistudio_api.infrastructure.config import is_gemini4_model
+ from aistudio_api.infrastructure.gateway.client import PreparedRequest
+ from aistudio_api.infrastructure.gateway.continuation import (
+@@ -41,6 +46,11 @@ from aistudio_api.infrastructure.gateway.wire_spec import WIRE_FINISH_REASON_CON
+ from aistudio_api.infrastructure.utils.logger import get_logger
+ 
+ logger = get_logger("streaming")
++round_log = logging.getLogger("family.stream_round")
++round_log.setLevel(logging.INFO)
++round_log.propagate = False
++if not round_log.handlers:
++    round_log.addHandler(logging.StreamHandler())
+ 
+ 
+ class StreamingGateway:
+@@ -64,9 +74,19 @@ class StreamingGateway:
+         cumulative_usage: dict[str, object] | None = None
+         final_finish_reason: int | None = None
+         current_body = request_body
++        stream_id = secrets.token_hex(8)
++        started = time.monotonic()
++        first_body = last_body = None
++        max_gap = 0.0
+ 
++        usage_record = current_usage.get()
++        guard = current_guard.get()
+         for continuation_round in range(MAX_CONTINUATION_ROUNDS + 1):
+-            parser = IncrementalJSONStreamParser()
++            if guard:
++                guard.counts = (0, 0)
++            if usage_record:
++                usage_record.round = continuation_round + 1
++            parser = IncrementalJSONStreamParser(strict=request.strict_finish)
+             utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+             latest_usage: dict[str, object] | None = None
+             latest_finish_reason: int | None = None
+@@ -78,6 +98,7 @@ class StreamingGateway:
+             emitted_any_chunk = False
+             has_received_chunks = False
+             status_code = 0
++            text_chars = thinking_chars = tool_calls = media = 0
+             accumulated_text_parts: list[str] = []
+             accumulated_text_len = 0
+ 
+@@ -85,6 +106,8 @@ class StreamingGateway:
+                 parsed_chunk: list[object],
+                 _acc_parts: list[str] = accumulated_text_parts,
+             ) -> list[tuple[str, object | None]]:
++                nonlocal first_body, last_body, max_gap
++                nonlocal text_chars, thinking_chars, tool_calls, media
+                 nonlocal \
+                     latest_usage, \
+                     latest_finish_reason, \
+@@ -96,6 +119,8 @@ class StreamingGateway:
+                 usage = parse_chunk_usage(parsed_chunk)
+                 if usage:
+                     latest_usage = usage
++                    if usage_record:
++                        usage_record.counts = usage
+                 if (
+                     isinstance(parsed_chunk, list)
+                     and len(parsed_chunk) > WIRE_RESPONSE_ID_INDEX
+@@ -176,6 +201,12 @@ class StreamingGateway:
+                                 )
+                             )
+                         if part.text:
++                            now = time.monotonic()
++                            if first_body is None:
++                                first_body = now
++                            if last_body is not None:
++                                max_gap = max(max_gap, now - last_body)
++                            last_body = now
+                             events.append(("body", part.text))
+                     elif part.kind == "standalone_signature":
+                         if part.thought_signature:
+@@ -200,6 +231,21 @@ class StreamingGateway:
+                     ):
+                         events.append(("candidate_part", part))
+                 _flush_batch(batch_kind, batch_items)
++                if guard:
++                    guard.observe(events, usage)
++                for kind, value in events:
++                    if kind == "body" and isinstance(value, str):
++                        text_chars += len(value)
++                    elif kind == "thinking" and isinstance(value, str):
++                        thinking_chars += len(value)
++                    elif kind == "tool_calls" and isinstance(value, list):
++                        tool_calls += len(value)
++                    elif kind in ("images", "reasoning_images") and isinstance(
++                        value, list
++                    ):
++                        media += len(value)
++                if usage_record:
++                    usage_record.observe(latest_raw_finish_reason, text_chars, thinking_chars, tool_calls, media)
+                 return events
+ 
+             async with aclosing(
+@@ -230,6 +276,8 @@ class StreamingGateway:
+                             continue
+                         if status_code != 200:
+                             raw_parts.append(text_payload)
++                            if request.strict_finish:
++                                continue
+                         elif len(head_sample) < 512:
+                             head_sample += text_payload[: 512 - len(head_sample)]
+                         for parsed_chunk in parser.feed(text_payload):
+@@ -240,11 +288,15 @@ class StreamingGateway:
+             if trailing_text:
+                 if status_code != 200:
+                     raw_parts.append(trailing_text)
+-                for parsed_chunk in parser.feed(trailing_text):
++                for parsed_chunk in parser.feed(trailing_text if status_code == 200 or not request.strict_finish else ""):
+                     for event in emit_parsed_chunk(parsed_chunk):
+                         emitted_any_chunk = True
+                         yield event
+ 
++            if request.strict_finish and status_code == 200 and (
++                parser.depth != 0 or parser.chunk_start is not None or parser.in_string
++            ):
++                raise TransportError("Incomplete JSON at the end of a buffered stream")
+             for parsed_chunk in parser.finish():
+                 for event in emit_parsed_chunk(parsed_chunk):
+                     emitted_any_chunk = True
+@@ -261,6 +313,12 @@ class StreamingGateway:
+                     "stream ended before HTTP response status arrived (connection failed)"
+                 )
+             if status_code != 200:
++                round_log.info(
++                    "family_error stream=%s round=%d status=%d",
++                    stream_id,
++                    continuation_round + 1,
++                    status_code,
++                )
+                 raise classify_error(status_code, raw_response)
+             if not has_received_chunks:
+                 raise TransportError(
+@@ -272,6 +330,28 @@ class StreamingGateway:
+                 if is_html_payload(head_sample):
+                     raise TransportError("upstream returned HTML error page on HTTP 200")
+ 
++            # Only numeric counters and a random per-stream ID, never raw payloads.
++            counts = latest_usage or {}
++            round_log.info(
++                "family_round stream=%s round=%d input=%s output=%s finish=%s "
++                "first_ms=%s max_gap_ms=%d elapsed_ms=%d status=%d "
++                "text_chars=%d thinking_chars=%d tools=%d media=%d",
++                stream_id,
++                continuation_round + 1,
++                counts.get("prompt_tokens"),
++                counts.get("completion_tokens"),
++                latest_raw_finish_reason,
++                round((first_body - started) * 1000)
++                if first_body is not None
++                else None,
++                round(max_gap * 1000),
++                round((time.monotonic() - started) * 1000),
++                status_code,
++                text_chars,
++                thinking_chars,
++                tool_calls,
++                media,
++            )
+             cumulative_usage = merge_continuation_usage(cumulative_usage, latest_usage)
+ 
+             if should_continue_output(
+@@ -283,6 +363,9 @@ class StreamingGateway:
+                 total_output_limit=total_output_limit,
+                 require_token_on_continuing=True,
+             ):
++                if usage_record:
++                    usage_record.outcome = "continuation"
++                    usage_record.finish("reported")
+                 logger.info(
+                     "触发 Gemini 4 自动续写: model=%s, round=%d",
+                     model,
+@@ -301,14 +384,25 @@ class StreamingGateway:
+             )
+             if is_terminal_wire_finish_reason(latest_finish_reason):
+                 final_finish_reason = latest_finish_reason
+-            elif json_truncated or is_gemini4_model(model):
++            elif not json_truncated and latest_raw_finish_reason not in (
++                None, WIRE_FINISH_REASON_CONTINUING
++            ):
++                # Preserve the wire code for delivery validation, never synthesize STOP.
++                final_finish_reason = latest_raw_finish_reason
++            elif usage_record and not json_truncated:
++                final_finish_reason = latest_raw_finish_reason
++            elif request.strict_finish or json_truncated or is_gemini4_model(model):
+                 raise TransportError(
+                     "stream ended without a terminal finish_reason (incomplete response)"
+                 )
+             else:
+                 final_finish_reason = 1
++            if usage_record:
++                terminal = is_terminal_wire_finish_reason(latest_finish_reason)
++                usage_record.outcome = "terminal" if terminal else "unrecognized_finish"
++                usage_record.finish("reported" if terminal else "unknown")
+             break
+ 
+-        yield ("finish_reason", final_finish_reason or 1)
++        yield ("finish_reason", final_finish_reason)
+         yield ("usage", cumulative_usage)
+         yield ("done", None)
+diff --git a/src/aistudio_api/infrastructure/gateway/transport.py b/src/aistudio_api/infrastructure/gateway/transport.py
+index 5a36c58..d350081 100644
+--- a/src/aistudio_api/infrastructure/gateway/transport.py
++++ b/src/aistudio_api/infrastructure/gateway/transport.py
+@@ -20,6 +20,7 @@ import httpx
+ 
+ from aistudio_api.config import settings
+ from aistudio_api.domain.errors import TransportError
++from aistudio_api.family.usage import dispatch as record_dispatch
+ from aistudio_api.infrastructure.account.cookie_parser import (
+     apply_set_cookies,
+     calculate_sapisid_hash,
+@@ -504,6 +505,7 @@ class HTTPStreamTransport:
+             }
+             if self.proxy_url:
+                 ipc_params["proxy"] = self.proxy_url
++            record_dispatch(url)
+             data = await ipc_proc.request(
+                 "rpc.send", ipc_params, timeout=self.timeout + 5.0
+             )
+@@ -533,6 +535,7 @@ class HTTPStreamTransport:
+         client = await self._get_client()
+         self._acquire_inflight(client)
+         try:
++            record_dispatch(url)
+             resp = await client.post(
+                 url,
+                 headers=clean_headers,
+@@ -627,6 +630,7 @@ class HTTPStreamTransport:
+             if self.proxy_url:
+                 ipc_params["proxy"] = self.proxy_url
+             try:
++                record_dispatch(url)
+                 async for ev in ipc_proc.stream_request(
+                     "rpc.send", ipc_params, timeout=self.timeout + 5.0
+                 ):
+@@ -671,6 +675,7 @@ class HTTPStreamTransport:
+                 headers=clean_headers,
+                 content=body.encode("utf-8", errors="replace"),
+             )
++            record_dispatch(url)
+             resp = await client.send(req, stream=True)
+             _sync_response_cookies(
+                 resp,
+diff --git a/tests/unit/test_api_responses.py b/tests/unit/test_api_responses.py
+index 3cca2bf..b540771 100644
+--- a/tests/unit/test_api_responses.py
++++ b/tests/unit/test_api_responses.py
+@@ -56,7 +56,7 @@ def test_to_gemini_usage_metadata_uses_visible_and_reasoning_tokens():
+         }
+     ).model_dump(mode="json") == {
+         "promptTokenCount": 9,
+-        "candidatesTokenCount": 316,
++        "candidatesTokenCount": 26,
+         "thoughtsTokenCount": 290,
+         "totalTokenCount": 325,
+         "cachedContentTokenCount": None,
+diff --git a/tests/unit/test_phase_upgrades.py b/tests/unit/test_phase_upgrades.py
+index 27f7cd9..88d99cc 100644
+--- a/tests/unit/test_phase_upgrades.py
++++ b/tests/unit/test_phase_upgrades.py
+@@ -200,7 +200,12 @@ def test_full_count_tokens_encoding_and_system_role_deduction() -> None:
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_streaming_gemini4_output_continuation_merges_rounds() -> None:
++async def test_streaming_gemini4_output_continuation_merges_rounds(monkeypatch) -> None:
++    metrics = []
++    monkeypatch.setattr(
++        "aistudio_api.infrastructure.gateway.streaming.round_log.info",
++        lambda fmt, *args: metrics.append(fmt % args),
++    )
+     sent_bodies: list[str] = []
+ 
+     class FakeSession:
+@@ -250,6 +255,11 @@ async def test_streaming_gemini4_output_continuation_merges_rounds() -> None:
+     assert second_wire[3][3] == 65536
+     assert isinstance(usage, dict)
+     assert usage["completion_tokens"] == 15
++    assert len(metrics) == 2
++    assert metrics[0].split()[1] == metrics[1].split()[1]
++    assert "round=1 input=100 output=10 finish=22" in metrics[0]
++    assert "round=2 input=100 output=5 finish=1" in metrics[1]
++    assert all(s not in "".join(metrics) for s in ("!proof", "cont_tok_1", "Part 1", "Part 2"))
+ 
+ 
+ def test_cached_content_store_and_webchannel_frames() -> None:
+diff --git a/web/src/components/layout/Sidebar.vue b/web/src/components/layout/Sidebar.vue
+index 98cdf85..c392242 100644
+--- a/web/src/components/layout/Sidebar.vue
++++ b/web/src/components/layout/Sidebar.vue
+@@ -1,5 +1,5 @@
+ <script setup lang="ts">
+-import { LayoutDashboard, Users, ScrollText, Sliders, Key, LogOut } from 'lucide-vue-next'
++import { LayoutDashboard, Users, ScrollText, Sliders, Key, LogOut, Network } from 'lucide-vue-next'
+ import { useAuthStore } from '@/stores/auth.ts'
+ import { useRouter, useRoute } from 'vue-router'
+ import { useSystemHealth } from '@/composables/useSystemHealth.ts'
+@@ -29,6 +29,11 @@ const navItems = [
+     path: '/accounts',
+     icon: Users,
+   },
++  {
++    name: '家庭组管理',
++    path: '/family',
++    icon: Network,
++  },
+   {
+     name: '调用记录',
+     path: '/logs',
+diff --git a/web/src/router/index.ts b/web/src/router/index.ts
+index 0f5893b..8522cef 100644
+--- a/web/src/router/index.ts
++++ b/web/src/router/index.ts
+@@ -3,10 +3,12 @@ import { useAuthStore } from '@/stores/auth.ts'
+ const LoginView = () => import('@/views/LoginView.vue')
+ const DashboardView = () => import('@/views/DashboardView.vue')
+ const AccountsView = () => import('@/views/AccountsView.vue')
++const FamilyView = () => import('@/views/FamilyView.vue')
+ const CallLogsView = () => import('@/views/CallLogsView.vue')
+ const SettingsView = () => import('@/views/SettingsView.vue')
+ 
+ const routes: RouteRecordRaw[] = [
++  { path: '/family', name: 'family', component: FamilyView, meta: { title: '家庭组管理' } },
+   {
+     path: '/login',
+     name: 'login',
+diff --git a/src/aistudio_api/infrastructure/gateway/model_discovery.py b/src/aistudio_api/infrastructure/gateway/model_discovery.py
+--- a/src/aistudio_api/infrastructure/gateway/model_discovery.py
++++ b/src/aistudio_api/infrastructure/gateway/model_discovery.py
+@@ -96,13 +96,6 @@
+         "description": "Gemini 4 Hydrogen flagship model",
+     },
+     {
+-        "id": "gemini-4-argon",
+-        "displayName": "Gemini 4 Argon",
+-        "description": "Gemini 4 Argon Pro flagship model",
+-        "paid": True,
+-        "accessModes": [3],
+-    },
+-    {
+         "id": "gemini-4-neon",
+         "displayName": "Gemini 4 Neon",
+         "description": "Gemini 4 Neon Pro flagship model",
