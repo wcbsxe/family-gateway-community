@@ -7,6 +7,22 @@ from pathlib import Path
 from .profile import capacity, testing
 
 
+def _validate_slot_capacity(db: sqlite3.Connection, size: int) -> None:
+    """Fail closed when configured capacity is smaller than an existing database."""
+    row = db.execute("SELECT sql FROM sqlite_master WHERE name='slots'").fetchone()
+    schema_limit = 0
+    if row and row[0]:
+        match = re.search(r"BETWEEN 1 AND (\d+)", row[0])
+        if match:
+            schema_limit = int(match.group(1))
+    max_slot = db.execute("SELECT COALESCE(MAX(id), 0) FROM slots").fetchone()[0]
+    existing_limit = max(schema_limit, max_slot)
+    if existing_limit > size:
+        raise ValueError(
+            f"capacity mismatch: database has {existing_limit} slots, cannot open with {size}"
+        )
+
+
 def _expand_slots(db: sqlite3.Connection, size: int) -> None:
     """Expand slot CHECK constraint before enabling foreign keys on startup."""
     row = db.execute("SELECT sql FROM sqlite_master WHERE name='slots'").fetchone()
@@ -43,6 +59,8 @@ def open_database(path: Path) -> sqlite3.Connection:
         # Validate ownership before changing persistent journal settings.
         if db.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
             raise RuntimeError("family database requires SQLite WAL on local storage")
+        if ("slots",) in existing:
+            _validate_slot_capacity(db, size)
         if existing and size > 5:
             _expand_slots(db, size)
         db.execute("PRAGMA foreign_keys=ON")

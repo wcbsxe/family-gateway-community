@@ -118,11 +118,9 @@ def _normalize_tail(req: GeminiGenerateContentRequest) -> GeminiGenerateContentR
     while end and (turns[end - 1].role or "").lower() in ("model", "assistant"):
         parts = turns[end - 1].parts
         if any(
-            p.text is None
-            or p.thought
-            or any(
+            any(
                 getattr(p, field) is not None
-                for field in p.model_fields_set - {"text", "thought"}
+                for field in p.model_fields_set - {"text", "thought", "thoughtSignature"}
             )
             for p in parts
         ):
@@ -130,7 +128,20 @@ def _normalize_tail(req: GeminiGenerateContentRequest) -> GeminiGenerateContentR
             raise HTTPException(
                 400, detail="末条助手消息含非纯文本内容，请补充一条用户消息。"
             )
-        if any(p.text.strip() for p in parts):
+        visible_parts = [
+            p for p in parts if not p.thought and p.text is not None and p.text.strip()
+        ]
+        if visible_parts:
+            has_thought_meta = any(
+                p.thought or p.thoughtSignature is not None for p in parts
+            )
+            if has_thought_meta:
+                cleaned = turns[end - 1].model_copy(
+                    update={"parts": [GeminiPart(text=p.text) for p in visible_parts]}
+                )
+                base_turns = [*turns[: end - 1], cleaned]
+            else:
+                base_turns = turns[:end]
             prompt = GeminiContent(
                 role="user",
                 parts=[
@@ -140,7 +151,15 @@ def _normalize_tail(req: GeminiGenerateContentRequest) -> GeminiGenerateContentR
                 ],
             )
             logger.info("family_tail=continue_text")
-            return req.model_copy(update={"contents": [*turns[:end], prompt]})
+            return req.model_copy(update={"contents": [*base_turns, prompt]})
+        if any(
+            p.thought or p.thoughtSignature is not None or p.text is None
+            for p in parts
+        ):
+            logger.info("family_tail=unsupported")
+            raise HTTPException(
+                400, detail="末条助手消息含非纯文本内容，请补充一条用户消息。"
+            )
         end -= 1
     if end == len(turns):
         return req
@@ -155,6 +174,50 @@ def _normalize_tail(req: GeminiGenerateContentRequest) -> GeminiGenerateContentR
         )
     logger.info("family_tail=drop_empty")
     return req.model_copy(update={"contents": turns[:end]})
+
+
+def _check_tool_turn_order(req: GeminiGenerateContentRequest) -> None:
+    """Reject out-of-order mid-history function calls with an actionable notice."""
+    for idx in range(1, len(req.contents)):
+        turn = req.contents[idx]
+        if any(p.functionCall is not None for p in turn.parts):
+            prev_role = (req.contents[idx - 1].role or "user").lower()
+            if prev_role in ("model", "assistant"):
+                logger.info("family_tail=tool_order")
+                raise HTTPException(
+                    400,
+                    detail="对话历史中的工具调用顺序异常（工具调用必须紧跟在用户消息或工具结果之后），请删除异常的工具消息楼层或新开对话再试。",
+                )
+
+
+def _normalize_thinking(
+    req: GeminiGenerateContentRequest, bare_model: str
+) -> GeminiGenerateContentRequest:
+    """Map unsupported gemini-3.8-flash MINIMAL thinking level to true 0-thinking off."""
+    if bare_model != "gemini-3.8-flash":
+        return req
+    cfg = req.generationConfig
+    if not cfg or not isinstance(cfg.thinkingConfig, dict):
+        return req
+    has_minimal = False
+    for key in ("thinkingLevel", "thinking_level", "level"):
+        val = cfg.thinkingConfig.get(key)
+        if isinstance(val, str) and val.strip().upper() == "MINIMAL":
+            has_minimal = True
+            break
+    if not has_minimal:
+        return req
+    updated_tc = dict(cfg.thinkingConfig)
+    for k in ("thinkingLevel", "thinking_level", "level", "thinking_budget", "budget"):
+        updated_tc.pop(k, None)
+    updated_tc["mode"] = 0
+    updated_tc["thinkingBudget"] = 0
+    logger.info("family_thinking=flash_minimal_to_off")
+    return req.model_copy(
+        update={
+            "generationConfig": cfg.model_copy(update={"thinkingConfig": updated_tc})
+        }
+    )
 
 
 def prepare(
@@ -173,9 +236,13 @@ def prepare(
             )
         return mode
 
-    supported = model.removeprefix("models/") in CHAT_MODELS
+    bare_model = model.removeprefix("models/")
+    supported = bare_model in CHAT_MODELS
     if supported:
         req = _normalize_tail(req)
+        _check_tool_turn_order(req)
+        req = _normalize_thinking(req, bare_model)
+        cfg = req.generationConfig
     if not req.familyComplete:
         return req, select("native", "disabled")
     if not supported:

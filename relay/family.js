@@ -25,7 +25,7 @@ const groupName=g=>g==='family02'?'二号家庭组':'一号家庭组';
 const states={
   ok:['登录正常','已有成功记录，当前未检测到登录失效。'],
   pending:['待验证','凭据已保存，等待正常使用产生成功记录，无需反复导入。'],
-  expired:['登录失效','请重新登录 Google 并联系管理员更新授权。恢复前无法生成，历史用量仍可查看。'],
+  expired:['登录失效','请重新登录 Google 后，在下方展开“更新我的 Cookies”自助续期原号授权。恢复前无法生成，历史用量仍可查看。'],
   missing:['凭据缺失','请联系管理员检查账号绑定和登录凭据。'],
   disabled:['账号已停用','请联系管理员确认上游账号状态。'],
   unknown:['状态未知','暂时无法确认登录状态，请稍后刷新。']
@@ -50,6 +50,8 @@ function render(data,user){
   banner.className=status.attention?'health attention':'health';
   add(banner,'b',status.label);
   add(banner,'small',status.hint);
+  const renewBox=el('renewBox');
+  if(renewBox)renewBox.open=data.health?.state==='expired'||data.health?.state==='missing';
   let attempts=0,tokens=0,uncertain=0;
   const cards=el('cards');
   cards.replaceChildren();
@@ -123,7 +125,7 @@ function renderAdmin(data){
   add(hero,'p',data.lines.length+' / '+data.capacity+' 条线路 · '+data.accounts.length+' 个上游账号 · '+data.lines.reduce((n,l)=>n+l.active,0)+' 个在途请求');
   const device=add(root,'article','','block');
   add(device,'h2',data.paired?'设备已配对':'配对管理设备');
-  add(device,'p',data.paired?'每次修改都需要已登记设备验证。账号导入和密钥恢复保留在 SSH 后台。':'查看无需密钥。请通过 SSH 获取 5 分钟有效的一次性配对码，选择本机 Windows Hello 或实体安全密钥。');
+  add(device,'p',data.paired?'换绑、暂停、恢复仍需已登记设备验证；成员原号续期 Cookies 可在下方线路里免密钥快速操作。导入新账号或删号保留在 SSH 后台。':'查看与原号续期 Cookies 无需密钥。请通过 SSH 获取 5 分钟有效的一次性配对码，选择本机 Windows Hello 或实体安全密钥。');
   const supported=window.PublicKeyCredential && PublicKeyCredential.parseCreationOptionsFromJSON &&
     PublicKeyCredential.parseRequestOptionsFromJSON && PublicKeyCredential.prototype.toJSON;
   if(!supported)add(device,'p','此浏览器只能查看。请在新版 Edge 或 Chrome 中使用设备验证。','warn');
@@ -185,6 +187,34 @@ function renderAdmin(data){
         if(confirm('确认'+action+' '+labelName+' 的线路？'))authorize({type:'sign',operation:{...base,action:l.paused?'resume':'pause'}});
       };
     }
+    if(!l.draining){
+      const renew=add(details,'details','','renew adminrenew');
+      renew.open=acc?.health?.state==='expired'||acc?.health?.state==='missing';
+      add(renew,'summary','快速续期原号 Cookies（免密钥 · 仅限当前绑定原号）');
+      const area=add(renew,'textarea');
+      area.rows=3;area.autocomplete='off';area.spellcheck=false;
+      area.placeholder='粘贴该成员原绑定 Google 号的 Cookies，或点下方选择 .json 文件';
+      const bar=add(renew,'div','','actions');
+      const picker=add(bar,'input');
+      picker.type='file';picker.accept='.json,.txt,application/json,text/plain';picker.hidden=true;
+      const pickBtn=add(bar,'button','选择文件');pickBtn.type='button';
+      const goBtn=add(bar,'button','验证并续期','primary');goBtn.type='button';
+      const msg=add(bar,'small');
+      msg.setAttribute('role','status');
+      pickBtn.onclick=()=>picker.click();
+      picker.onchange=async()=>{
+        const file=picker.files?.[0];
+        picker.value='';
+        if(!file)return;
+        if(file.size>256*1024){msg.textContent='文件超出 256KB 限制，请只选择单个账号的导出文件。';return;}
+        area.value=await file.text();
+        msg.textContent='已读取文件，点击“验证并续期”提交。';
+      };
+      goBtn.onclick=()=>postCookieRenewal(
+        {...(data.group?{group:data.group}:{}),slot:l.slot},
+        msg,area,goBtn
+      );
+    }
     add(details,'small','预计 '+date(l.quota.window.reset_ms)+' 重置 · 账号剩余采用社区参考值');
     for(const [key,p] of Object.entries(l.quota.pools)){
       const tile=add(details,'div','','pool');
@@ -234,6 +264,11 @@ function clear(){
   el('admin').replaceChildren();
   el('heading').textContent='家庭组';
   el('content').hidden=true;
+  const ci=el('cookieInput'),cf=el('cookieFile'),cm=el('cookieMsg'),rb=el('renewBox');
+  if(ci)ci.value='';
+  if(cf)cf.value='';
+  if(cm)cm.textContent='';
+  if(rb)rb.open=false;
   for(const key of ['identity','health','cards','tokens','summary','reset','history','extra','notice'])el(key).replaceChildren();
   el('notice').hidden=false;
 }
@@ -309,8 +344,77 @@ async function load(){
     if(err===401)add(box,'a','前往登录 ↗').href='/login';
   }finally{clearTimeout(timer);if(id===generation)loading=false}
 }
+let cookieBusy=false;
+async function postCookieRenewal(extra,msg,input,submit){
+  if(cookieBusy||!input||!session)return;
+  const raw=(input.value||'').trim();
+  if(!raw){
+    if(msg)msg.textContent='请先粘贴 Cookies 文本或选择文件。';
+    return;
+  }
+  if(raw.length>256*1024){
+    if(msg)msg.textContent='内容超过 256KB 限制，请只导出单个 Google 账号的 Cookies。';
+    return;
+  }
+  input.value='';
+  cookieBusy=true;
+  if(submit)submit.disabled=true;
+  if(msg)msg.textContent='正在核对原号并更新凭据…';
+  const id=generation;
+  const post=()=>fetch('/family/api/cookies',{method:'POST',cache:'no-store',redirect:'error',
+    headers:{'Content-Type':'application/json',Authorization:'Bearer '+session.access_token,'New-Api-User':String(session.user.id)},
+    body:JSON.stringify({...extra,cookies:raw})});
+  try{
+    let r=await post();
+    if(r.status===401&&id===generation){
+      session=null;
+      const rf=await fetch('/api/user/auth/refresh',{method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error'});
+      if(rf.ok){
+        const b=await rf.json();
+        if(b.success&&b.data?.access_token&&b.data.user?.id){
+          session=b.data;
+          r=await post();
+        }
+      }
+    }
+    let result={};
+    try{result=await r.json()}catch{}
+    if(id!==generation)return;
+    if(!r.ok){
+      if(msg)msg.textContent=result.error||'更新失败，请稍后重试。';
+      return;
+    }
+    const count=result.cookie_count;
+    await load();
+    if(session&&el('cookieMsg')&&!extra.slot)el('cookieMsg').textContent='已更新 '+count+' 条 Cookie，状态已刷新。';
+    else if(session&&extra.slot)alert('已更新 '+count+' 条 Cookie，状态已刷新。');
+  }catch{
+    if(id===generation&&msg)msg.textContent='网络异常，请稍后重试。';
+  }finally{
+    cookieBusy=false;
+    if(submit)submit.disabled=false;
+  }
+}
+async function renewCookies(){
+  return postCookieRenewal({},el('cookieMsg'),el('cookieInput'),el('cookieSubmit'));
+}
 el('refresh').onclick=load;
 el('range').onchange=load;
+const cookiePick=el('cookiePick'),cookieFile=el('cookieFile'),cookieSubmit=el('cookieSubmit');
+if(cookiePick&&cookieFile)cookiePick.onclick=()=>cookieFile.click();
+if(cookieFile)cookieFile.onchange=async()=>{
+  const file=cookieFile.files?.[0];
+  cookieFile.value='';
+  if(!file)return;
+  if(file.size>256*1024){
+    if(el('cookieMsg'))el('cookieMsg').textContent='文件超出 256KB 限制，请只选择单个账号的导出文件。';
+    return;
+  }
+  const text=await file.text();
+  if(el('cookieInput'))el('cookieInput').value=text;
+  if(el('cookieMsg'))el('cookieMsg').textContent='已读取文件，点击“验证并更新”提交。';
+};
+if(cookieSubmit)cookieSubmit.onclick=renewCookies;
 window.addEventListener('pagehide',clear);
 window.addEventListener('pageshow',onVisible);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)clear();else onVisible()});

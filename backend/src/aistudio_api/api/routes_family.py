@@ -10,16 +10,27 @@ from dataclasses import asdict
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, Field
 
 from aistudio_api.family.admin import health, ready
 from aistudio_api.family.bindings import Unavailable
 from aistudio_api.family.identity import member_id
+from aistudio_api.family.self_import import (
+    MAX_COOKIES_TEXT_CHARS,
+    SelfImportError,
+    renew_member_cookies,
+    renew_slot_cookies,
+)
 from aistudio_api.family.usage_summary import usage_summary
 
 from .routes_family_admin import Change, dashboard, update
 from .state import runtime_state
 
 router = APIRouter(include_in_schema=False)
+
+
+class SelfCookies(BaseModel):
+    cookies: str = Field(..., min_length=1, max_length=MAX_COOKIES_TEXT_CHARS)
 
 
 def _bridge(request: Request) -> bytes:
@@ -62,6 +73,27 @@ async def signed_change(slot: int, cmd: Change, request: Request, response: Resp
             raise HTTPException(409, "账号已变化")
         cmd = cmd.model_copy(update={"account": matches[0]})
     return await update(slot, cmd, request, response)
+
+
+@router.post("/api/family/control/{slot}/cookies")
+async def admin_renew_slot_cookies(
+    slot: int, payload: SelfCookies, request: Request, response: Response
+):
+    _bridge(request)
+    family = getattr(request.app.state, "family", None)
+    if not family:
+        raise HTTPException(404, "接口不可用")
+    if not 1 <= slot <= family.bindings.capacity:
+        raise HTTPException(400, "槽位编号无效")
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return await renew_slot_cookies(
+            family, runtime_state, slot, payload.cookies
+        )
+    except SelfImportError as exc:
+        raise HTTPException(exc.status, exc.message) from exc
+    except (sqlite3.Error, OSError) as exc:
+        raise HTTPException(503, "账号存储暂不可用，请稍后重试") from exc
 
 
 @router.get("/api/family/me/usage")
@@ -116,3 +148,26 @@ async def my_usage(
         raise HTTPException(403, "成员未绑定或线路已暂停") from exc
     except (sqlite3.Error, OSError, ValueError, LookupError) as exc:
         raise HTTPException(503, "用量账本暂不可用") from exc
+
+
+@router.post("/api/family/me/cookies")
+async def renew_my_cookies(
+    payload: SelfCookies, request: Request, response: Response
+):
+    family = getattr(request.app.state, "family", None)
+    if (
+        not family
+        or not request.client
+        or request.client.host not in {"127.0.0.1", "::1"}
+    ):
+        raise HTTPException(404, "接口不可用")
+    member = member_id(request, family.key)
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return await renew_member_cookies(
+            family, runtime_state, member, payload.cookies
+        )
+    except SelfImportError as exc:
+        raise HTTPException(exc.status, exc.message) from exc
+    except (sqlite3.Error, OSError) as exc:
+        raise HTTPException(503, "账号存储暂不可用，请稍后重试") from exc

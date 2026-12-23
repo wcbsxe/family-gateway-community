@@ -34,6 +34,17 @@ footer{padding:18px 0 36px}.history{display:grid;grid-template-columns:repeat(4,
 .health{display:flex;align-items:baseline;gap:6px 14px;flex-wrap:wrap;margin-bottom:16px;padding:13px 18px;background:#e2f4ed;border-radius:14px;color:#075747}
 .health.attention{background:#fff0dc;color:#814708}
 .health small{color:inherit}.attention{color:#a03420}
+.renew{margin-bottom:16px;background:white;border:1px solid #dce6e1;border-radius:16px;padding:14px 18px}
+.renew[open]{border-color:#087964}
+.renew summary{cursor:pointer;font-weight:650;font-size:15px}
+.renew p{margin-top:8px}
+.renew textarea{width:100%;margin-top:10px;padding:10px;border-radius:10px;border:1px solid #cadad5;font:13px/1.5 ui-monospace,Consolas,monospace;resize:vertical;color:inherit;background:#f9fbfa}
+.renew .actions{margin:10px 0 0}
+.renew button[type=button]#cookieSubmit{background:#0a6958;color:white}
+.renew button:disabled{background:#7e938f;cursor:not-allowed}
+.adminrenew{margin:12px 0 6px;padding:10px 14px;background:#f8fbfa}
+.adminrenew summary{font-size:14px}
+.adminrenew button.primary{background:#0a6958;color:white}
 </style>
 <script defer src="/family/family.js"></script></head>
 <body><nav><b><i></i>家庭组</b><a href="/console">返回控制台 ↗</a></nav>
@@ -42,6 +53,17 @@ footer{padding:18px 0 36px}.history{display:grid;grid-template-columns:repeat(4,
 <div id="admin" hidden></div>
 <div id="content" hidden>
 <div id="health" role="status" class="health"></div>
+<details id="renewBox" class="renew">
+<summary>更新我的 Cookies（仅限当前绑定原号）</summary>
+<p>支持 Cookie-Editor 导出的 JSON 数组、单账号 JSON 文件、Netscape 或键值对文本。提交后服务端会核对是否为当前绑定原号，仅原位续期，不接受换绑新号。提交后输入框会立即清空。</p>
+<textarea id="cookieInput" rows="5" autocomplete="off" spellcheck="false" placeholder="粘贴本人 Google Cookies 文本，或点击下方选择 .json 文件"></textarea>
+<div class="actions">
+<input id="cookieFile" type="file" accept=".json,.txt,application/json,text/plain" hidden>
+<button id="cookiePick" type="button">选择文件</button>
+<button id="cookieSubmit" type="button">验证并更新</button>
+<small id="cookieMsg" role="status"></small>
+</div>
+</details>
 <section class="hero"><small>本周期 · 当前绑定账号下我的已确认 Token</small><strong id="tokens"></strong><p id="summary"></p></section>
 <div class="row block"><h2>模型额度</h2><small id="reset"></small></div>
 <div class="grid" id="cards"></div>

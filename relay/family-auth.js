@@ -9,30 +9,46 @@ class FamilyError extends Error {
 }
 
 // 仅访问固定的回环服务，不跟随重定向，不沿用客户端请求头。
-function readLocal(port, path, headers, signal, payload) {
+function readLocal(port, path, headers, signal, payload, parseError = false) {
   return new Promise((resolve, reject) => {
     const endpoint=typeof port==='string'?{socketPath:port}:{host:'127.0.0.1',port};
     const req = http.request({...endpoint, path, headers, signal,
       method:payload?'POST':'GET'}, res => {
       res.on('error', reject);
-      if (res.statusCode !== 200 || !/^application\/json\b/i.test(res.headers['content-type'] || '')) {
+      const isJson = /^application\/json\b/i.test(res.headers['content-type'] || '');
+      const readErr = parseError && res.statusCode >= 400 && res.statusCode < 500 && isJson;
+      if ((res.statusCode !== 200 || !isJson) && !readErr) {
         res.destroy();
         return resolve({status:res.statusCode});
       }
+      const limit = readErr ? 4096 : 1024 * 1024;
       const parts = [];
       let bytes = 0;
+      let overflow = false;
       res.on('data', part => {
         bytes += part.length;
-        if (bytes > 1024 * 1024) return res.destroy(new Error('response too large'));
+        if (bytes > limit) {
+          if (readErr) {
+            overflow = true;
+            return res.destroy();
+          }
+          return res.destroy(new Error('response too large'));
+        }
         parts.push(part);
       });
       res.on('end', () => {
         try {
-          resolve({status:200, body:JSON.parse(Buffer.concat(parts).toString('utf8'))});
+          resolve({status:res.statusCode, body:JSON.parse(Buffer.concat(parts).toString('utf8'))});
         } catch (err) {
+          if (readErr) return resolve({status:res.statusCode});
           reject(err);
         }
       });
+      if (readErr) {
+        res.on('close', () => {
+          if (overflow) resolve({status:res.statusCode});
+        });
+      }
     });
     req.on('error', reject);
     req.end(payload);

@@ -9,7 +9,9 @@ const keepAliveMs=(()=>{
   const raw=Number(process.env.FAMILY_KEEPALIVE_MS);
   return Number.isFinite(raw)&&raw>0?raw:15000;
 })();
-const familyUsage=require('./family-usage').configure(dest);
+const familyUsageModule=require('./family-usage');
+const familyUsage=familyUsageModule.configure(dest);
+const familyCookies=familyUsageModule.configureCookies(dest);
 const device=require('./family-device/index.js');
 const familyPage=fs.readFileSync(__dirname+'/family.html');
 const familyScript=fs.readFileSync(__dirname+'/family.js');
@@ -131,6 +133,7 @@ function apiError(res,status,message){
 const server=http.createServer((req,res)=>{
   const original=req.url.split('?',1)[0];
   if(original==='/family/api/usage')return familyUsage(req,res);
+  if(original==='/family/api/cookies')return familyCookies(req,res);
   if(original==='/family/api/device')return device.handle(req,res,dest,Number(process.env.FAMILY_USAGE_PORT));
   if(['/family','/family/','/family/family.js'].includes(original)){
     if(!['GET','HEAD'].includes(req.method)){res.writeHead(405);return res.end()}

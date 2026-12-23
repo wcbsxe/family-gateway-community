@@ -45,6 +45,8 @@ RULES = {
     "private key": r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
     "service token": r"\b(?:sk-|gh[pousr]_|github_pat_|AIza|xox[baprs]-|AKIA)[\w-]{16,}",
     "session": r"\b(?:SAPISID|__Secure-[13]PSID|SID|HSID)\s*=\s*[^;\s]{10,}",
+    "login bundle": r"""["'](?:cookies|storage_state)["']\s*:\s*\[\s*\{[^}]{0,500}["']value["']\s*:\s*["'][^"'\s]{20,}["']""",
+    "SSH host config": r"(?im)^\s*(?:HostName|IdentityFile|ProxyJump)\s+[^\s]+",
     "JWT": r"\beyJ[\w-]{10,}\.[\w-]{8,}\.[\w-]{8,}",
     "authorization": r"\b(?:Bearer|Basic)\s+[a-z0-9_./+=-]{18,}",
     "assignment": r"""(?im)^\s*(?:export\s+)?[\w-]*(?:password|secret|api_key|channel_key|token)["']?\s*[:=]\s*["']?[\w./+~-]{12,}\s*["']?,?\s*$""",

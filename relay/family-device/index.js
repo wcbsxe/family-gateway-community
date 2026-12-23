@@ -2,6 +2,7 @@
 const fs=require('node:fs');
 const crypto=require('node:crypto');
 const {FamilyError,identity,readLocal}=require('../family-auth');
+const {GROUPS,groupCapacity}=require('../family-roster');
 const web=require('@simplewebauthn/server');
 const rp=process.env.FAMILY_PUBLIC_DOMAIN || '';
 const origin='https://'+rp;
@@ -49,11 +50,9 @@ function health(raw){
 }
 function expectedCapacity(group,rosterData){
   if(process.env.FAMILY_PANEL_SOCKET){
-    requireOk(['family01','family02'].includes(group),'未识别的家庭组');
-    const data=rosterData??JSON.parse(fs.readFileSync(process.env.CREDENTIALS_DIRECTORY+'/family-roster','utf8'));
-    const len=data?.[group]?.length;
-    requireOk(len===5||len===6,'前后端家庭组配置不一致');
-    return len;
+    requireOk(GROUPS.includes(group),'未识别的家庭组');
+    try{return groupCapacity(group,rosterData)}
+    catch{throw new FamilyError(403,'前后端家庭组配置不一致')}
   }
   if(testing)return 10;
   const raw=process.env.FAMILY_CAPACITY ?? '5';
@@ -73,7 +72,7 @@ async function overview(port,signal,group,expected){
 }
 function command(op){
   const group=op.group;
-  requireOk(process.env.FAMILY_PANEL_SOCKET?['family01','family02'].includes(group):group===undefined);
+  requireOk(process.env.FAMILY_PANEL_SOCKET?GROUPS.includes(group):group===undefined);
   const cap=expectedCapacity(group);
   const {slot,version,paused,action,account='',shared=false}=op;
   requireOk(Number.isInteger(slot)&&slot>=1&&slot<=cap&&(testing||!shared)&&Number.isSafeInteger(version)&&version>0&&

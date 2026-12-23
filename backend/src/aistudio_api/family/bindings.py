@@ -1,4 +1,4 @@
-"""Five slots, immutable binding history and drain-before-replace semantics."""
+"""Exclusive production slots (5 or 6), immutable binding history and drain-before-replace semantics."""
 
 import asyncio
 import time

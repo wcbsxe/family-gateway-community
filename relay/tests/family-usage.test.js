@@ -147,6 +147,47 @@ test('双组不对称容量支持一号六人、二号五人',async t=>{
   assert.deepEqual(seen,[['a','7']]);
 });
 
+test('family-roster 单源校验拒绝非法名单并联动 fail-closed', async t => {
+  const {validateRoster, groupCapacity} = require('../family-roster');
+  const {overview} = require('../family-device/index.js');
+  const valid = (n1 = 6, n2 = 5) => ({
+    family01: Array.from({length: n1}, (_, i) => ({id: 2 + i, name: 'a' + i})),
+    family02: Array.from({length: n2}, (_, i) => ({id: 10 + i, name: 'b' + i})),
+  });
+  assert.equal(groupCapacity('family01', valid(6, 5)), 6);
+  assert.equal(groupCapacity('family02', valid(6, 5)), 5);
+
+  const dup = valid(5, 5);
+  dup.family02[0].id = dup.family01[0].id;
+  const badAdmin = valid(5, 5);
+  badAdmin.family01[0].id = 1;
+  const badName = valid(5, 5);
+  badName.family02[0].name = '   ';
+  for (const bad of [null, [], dup, badAdmin, badName, valid(7, 5), valid(4, 5)]) {
+    assert.throws(() => validateRoster(bad));
+  }
+
+  const dir = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'roster-bad-'));
+  const socket = process.platform === 'win32' ? '\\\\.\\pipe\\roster-' + crypto.randomUUID() : dir + '/roster.sock';
+  process.env.CREDENTIALS_DIRECTORY = dir;
+  process.env.FAMILY_PANEL_SOCKET = socket;
+  t.after(() => {
+    delete process.env.FAMILY_PANEL_SOCKET;
+    delete process.env.CREDENTIALS_DIRECTORY;
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+  fs.writeFileSync(dir + '/family-roster', JSON.stringify(dup));
+  await assert.rejects(() => overview(1, AbortSignal.timeout(500), 'family01'), e => e.status === 403);
+
+  const auth = await listen(t, (req, res) => {
+    res.writeHead(200, {'content-type': 'application/json'});
+    res.end(JSON.stringify({success: true, data: req.url.endsWith('sessions') ? [{current: true}] : {id: 2, group: 'family01', role: 1, status: 1}}));
+  });
+  const port = await listen(t, handler(auth, 1, 'one'));
+  const res = await fetch('http://127.0.0.1:' + port + '/family/api/usage', {headers: {Authorization: 'Bearer member'}});
+  assert.equal(res.status, 503);
+});
+
 test('默认关闭，凭据缺失时单独返回 503', async t => {
   const {configure} = require('../family-usage');
   const saved = {...process.env};
@@ -166,4 +207,109 @@ test('默认关闭，凭据缺失时单独返回 503', async t => {
       else process.env[name] = saved[name];
     }
   }
+});
+
+test('自助原号续期按组隔离、限流、校验格式且不泄露内部字段', async t => {
+  const {cookiesHandler} = require('../family-usage');
+  const dir = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'cookies-'));
+  const socket = process.platform === 'win32' ? '\\\\.\\pipe\\cookies-' + crypto.randomUUID() : dir + '/cookies.sock';
+  process.env.CREDENTIALS_DIRECTORY = dir;
+  process.env.FAMILY_PANEL_SOCKET = socket;
+  t.after(() => {
+    delete process.env.FAMILY_PANEL_SOCKET;
+    delete process.env.CREDENTIALS_DIRECTORY;
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+  const list = id => Array.from({length: 5}, (_, i) => ({id: id + i, name: 'm' + (id + i)}));
+  fs.writeFileSync(dir + '/family-roster', JSON.stringify({family01: list(2), family02: list(7)}));
+  fs.writeFileSync(dir + '/family-channel-02', 'two');
+  fs.writeFileSync(dir + '/family-control', 'ctrl-one');
+  fs.writeFileSync(dir + '/family-control-02', 'ctrl-two');
+
+  const user = {id: 7, group: 'family02', role: 1, status: 1};
+  const auth = await listen(t, (req, res) => {
+    res.writeHead(200, {'content-type': 'application/json'});
+    res.end(JSON.stringify({success: true, data: req.url.endsWith('sessions') ? [{current: true}] : user}));
+  });
+
+  const seen = [];
+  let replyStatus = 200;
+  let replyBody = {ok: true, cookie_count: 3, health: {state: 'pending', cooldowns: {}}, secret: 'hidden'};
+  const backend = target => (req, res) => {
+    let raw = '';
+    req.on('data', d => raw += d);
+    req.on('end', () => {
+      seen.push([target, req.url, req.headers['x-family-member'], req.headers['x-goog-api-key'], req.headers['x-family-control'], raw]);
+      res.writeHead(replyStatus, {'content-type': 'application/json'});
+      res.end(JSON.stringify(replyBody));
+    });
+  };
+  const a = await listen(t, backend('a'));
+  const b = http.createServer(backend('b'));
+  await new Promise(resolve => b.listen(socket, resolve));
+  t.after(() => b.close());
+
+  const port = await listen(t, cookiesHandler(auth, a, 'one', {windowMs: 60000, maxAttempts: 3}));
+  const url = 'http://127.0.0.1:' + port + '/family/api/cookies';
+  const hdr = {'content-type': 'application/json', Authorization: 'Bearer member'};
+
+  assert.equal((await fetch(url, {method: 'GET', headers: hdr})).status, 405);
+  assert.equal((await fetch(url, {method: 'POST', headers: {Authorization: 'Bearer member'}})).status, 415);
+
+  // Admin requires valid group & slot, then routes via control secret
+  user.id = 1; user.role = 100; user.group = 'default';
+  assert.equal((await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({cookies: 'demo=fixture'})})).status, 400);
+  assert.equal((await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({group: 'family02', slot: 9, cookies: 'demo=fixture'})})).status, 400);
+  const adminOk2 = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({group: 'family02', slot: 2, cookies: 'demo=fixture'})});
+  assert.equal(adminOk2.status, 200);
+  assert.deepEqual(await adminOk2.json(), {ok: true, cookie_count: 3, health: {state: 'pending', cooldowns: {}}});
+  assert.equal(seen[0][0], 'b');
+  assert.equal(seen[0][1], '/api/family/control/2/cookies');
+  assert.equal(seen[0][4], 'ctrl-two');
+  const adminOk1 = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({group: 'family01', slot: 3, cookies: 'demo=fixture'})});
+  assert.equal(adminOk1.status, 200);
+  assert.equal(seen[1][0], 'a');
+  assert.equal(seen[1][1], '/api/family/control/3/cookies');
+  assert.equal(seen[1][4], 'ctrl-one');
+  seen.length = 0;
+
+  // Cross-group blocked
+  user.id = 7; user.role = 1; user.group = 'family01';
+  assert.equal((await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({cookies: 'demo=fixture'})})).status, 403);
+
+  // Valid group 2 renewal -> goes to unix socket/pipe, strips secret
+  user.id = 7; user.role = 1; user.group = 'family02';
+  const ok = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({cookies: 'demo=fixture'})});
+  assert.equal(ok.status, 200);
+  const okBody = await ok.json();
+  assert.deepEqual(okBody, {ok: true, cookie_count: 3, health: {state: 'pending', cooldowns: {}}});
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0][0], 'b');
+  assert.equal(seen[0][1], '/api/family/me/cookies');
+  assert.equal(seen[0][2], '7');
+  assert.equal(seen[0][3], 'two');
+
+  // 403 detail passthrough
+  replyStatus = 403;
+  replyBody = {detail: '该 Cookies 与当前绑定的 Google 账号不一致'};
+  const mismatch = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({cookies: 'demo=fixture'})});
+  assert.equal(mismatch.status, 403);
+  assert.match((await mismatch.json()).error, /不一致/);
+
+  // 500 -> generic 503
+  replyStatus = 500;
+  replyBody = {detail: 'internal-secret-error'};
+  const err503 = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({cookies: 'demo=fixture'})});
+  assert.equal(err503.status, 503);
+  assert.ok(!(await err503.text()).includes('internal-secret-error'));
+
+  // 4th attempt within window -> 429 + Retry-After
+  const limited = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({cookies: 'demo=fixture'})});
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers.get('retry-after')) >= 1);
+
+  // Oversize body rejected with 413 for another member
+  user.id = 3; user.group = 'family01';
+  const big = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({cookies: 'x'.repeat(260 * 1024)})});
+  assert.equal(big.status, 413);
 });

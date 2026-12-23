@@ -111,3 +111,73 @@ test('收到 429 后点击刷新也遵守 Retry-After',async()=>{
   assert.equal(calls,1);
   assert.match(nodes.notice.textContent,/秒后/);
 });
+
+test('失效时自动展开原号续期区，提交与清空会立即清除输入',async()=>{
+  const events={},nodes={};
+  const posted=[];
+  const node=()=>({style:{},value:'',open:false,children:[],append(n){this.children.push(n)},
+    setAttribute(){},replaceChildren(){this.textContent='';this.children=[]}});
+  const document={hidden:false,getElementById:id=>nodes[id]??=node(),createElement:node,
+    addEventListener:(k,f)=>events[k]=f};
+  const fetch=async(url,opts)=>{
+    if(url.includes('refresh'))return {ok:true,json:()=>({success:true,data:{access_token:'mock',user:{id:2}}})};
+    if(url==='/family/api/cookies'){
+      posted.push(JSON.parse(opts.body));
+      return {ok:true,json:()=>({ok:true,cookie_count:2,health:{state:'pending',cooldowns:{}}})};
+    }
+    return {ok:true,json:()=>({health:{state:'expired',cooldowns:{}},quota:{window:{reset_ms:1},pools:{}},
+      totals:{attempts:0,total_tokens:0,input_tokens:0,output_tokens:0,partial_tokens:0,cached_tokens:0,thinking_tokens:0}})};
+  };
+  const ctx={document,window:document,navigator:{},fetch,AbortController,setTimeout,clearTimeout};
+  vm.runInNewContext(script,ctx);
+  await nodes.refresh.onclick();
+  assert.equal(nodes.renewBox.open,true);
+  nodes.cookieInput.value='demo=fixture';
+  await nodes.cookieSubmit.onclick();
+  assert.equal(nodes.cookieInput.value,'');
+  assert.equal(posted.length,1);
+  assert.deepEqual(posted[0],{cookies:'demo=fixture'});
+  assert.match(nodes.cookieMsg.textContent,/已更新 2 条/);
+  nodes.cookieInput.value='demo=fixture';
+  document.hidden=true;
+  events.visibilitychange();
+  assert.equal(nodes.cookieInput.value,'');
+  assert.equal(nodes.renewBox.open,false);
+});
+
+test('管理员线路展开区支持免密钥快速续期原号 Cookies 并自动展开失效槽位',async()=>{
+  const nodes={},posted=[],alerts=[];
+  const node=(tag='')=>({tag,style:{},value:'',open:false,children:[],append(n){this.children.push(n);return n},
+    setAttribute(){},replaceChildren(){this.textContent='';this.children=[]}});
+  const document={hidden:false,getElementById:id=>nodes[id]??=node(),createElement:node,addEventListener(){}};
+  const fetch=async(url,opts)=>{
+    if(url.includes('refresh'))return {ok:true,json:()=>({success:true,data:{access_token:'mock',user:{id:1}}})};
+    if(url==='/family/api/cookies'){
+      posted.push(JSON.parse(opts.body));
+      return {ok:true,json:()=>({ok:true,cookie_count:3,health:{state:'pending',cooldowns:{}}})};
+    }
+    return {ok:true,json:()=>({admin:true,groups:[{group:'family01',capacity:5,paired:false,
+      accounts:[{id:'a1',tier:'Ultra',ready:true,enabled:true,health:{state:'expired',cooldowns:{}}}],
+      lines:[{slot:1,name:'Alpha',version:1,account:'a1',shared:false,paused:false,active:0,draining:false,
+        quota:{window:{reset_ms:1},pools:{}}}]}]})};
+  };
+  const ctx={document,window:document,navigator:{},fetch,AbortController,setTimeout,clearTimeout,alert:m=>alerts.push(m)};
+  vm.runInNewContext(script,ctx);
+  await nodes.refresh.onclick();
+  const find=pred=>{
+    const hit=[];
+    const walk=n=>{if(pred(n))hit.push(n);for(const c of n.children||[])walk(c)};
+    walk(nodes.admin);
+    return hit;
+  };
+  const renewBoxes=find(n=>n.className==='renew adminrenew');
+  assert.equal(renewBoxes.length,1);
+  assert.equal(renewBoxes[0].open,true);
+  const area=find(n=>n.tag==='textarea')[0];
+  const goBtn=find(n=>n.tag==='button'&&n.textContent==='验证并续期')[0];
+  area.value='demo=fixture';
+  await goBtn.onclick();
+  assert.equal(area.value,'');
+  assert.deepEqual(posted,[{group:'family01',slot:1,cookies:'demo=fixture'}]);
+  assert.match(alerts[0],/已更新 3 条/);
+});

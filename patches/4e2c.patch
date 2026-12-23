@@ -1356,3 +1356,36 @@ diff --git a/src/aistudio_api/infrastructure/gateway/model_discovery.py b/src/ai
          "id": "gemini-4-neon",
          "displayName": "Gemini 4 Neon",
          "description": "Gemini 4 Neon Pro flagship model",
+diff --git a/src/aistudio_api/application/error_classifier.py b/src/aistudio_api/application/error_classifier.py
+--- a/src/aistudio_api/application/error_classifier.py
++++ b/src/aistudio_api/application/error_classifier.py
+@@ -19,6 +19,8 @@
+     UsageLimitExceeded,
+     parse_upstream_grpc_error,
+ )
++from aistudio_api.family.friendly_errors import humanize_error
++from aistudio_api.family.sessions import current
+ 
+ SHORT_RATE_LIMIT_COOLDOWN_SECONDS = 600
+ 
+@@ -124,7 +126,7 @@
+         return 0.0
+ 
+ 
+-def classify_gemini_error_payload(exc: Exception) -> tuple[int, str, str]:
++def _classify_gemini_error_payload_raw(exc: Exception) -> tuple[int, str, str]:
+     """Extract standard Gemini HTTP status code, message, and status string from an exception."""
+     if isinstance(exc, SessionExpiredError):
+         return (
+@@ -166,3 +168,11 @@
+     if isinstance(exc, AistudioError):
+         return 500, str(exc), "INTERNAL"
+     return 500, str(exc), "INTERNAL"
++
++
++def classify_gemini_error_payload(exc: Exception) -> tuple[int, str, str]:
++    """Extract Gemini error payload; humanize English upstream text for family requests."""
++    status, message, status_str = _classify_gemini_error_payload_raw(exc)
++    if current.get() is not None:
++        return status, humanize_error(status, message), status_str
++    return status, message, status_str

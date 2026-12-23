@@ -581,3 +581,92 @@ def test_complete_parts_reports_10min_thinking_only_interrupt():
         assert fake_usage.delivery == "missing_finish"
     finally:
         current_usage.reset(token)
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_model_tail_with_thought_and_visible_text_continues(complete, caplog):
+    caplog.set_level("INFO", logger=w.__name__)
+    req = request(
+        familyComplete=complete,
+        contents=[
+            {"role": "user", "parts": [{"text": "hello"}]},
+            {
+                "role": "model",
+                "parts": [
+                    {"text": "hidden thought", "thought": True},
+                    {"text": "real answer", "thoughtSignature": "sig-opaque"},
+                ],
+            },
+        ],
+    )
+    before = req.model_dump()
+    out, mode = w.prepare(req, MODEL)
+    assert mode == ("wrap" if complete else "native")
+    assert req.model_dump() == before
+    assert len(out.contents) == 3
+    assert out.contents[1].role == "model"
+    assert len(out.contents[1].parts) == 1
+    assert out.contents[1].parts[0].text == "real answer"
+    assert out.contents[1].parts[0].thought is None
+    assert out.contents[1].parts[0].thoughtSignature is None
+    assert out.contents[2].role == "user"
+    assert "继续" in out.contents[2].parts[0].text
+    assert "continue_text" in caplog.text
+
+
+@pytest.mark.parametrize("key,raw", [("thinkingLevel", "minimal"), ("thinkingLevel", "MINIMAL"), ("thinking_level", "minimal")])
+def test_flash_minimal_thinking_disabled_to_off(key, raw):
+    req = request(generationConfig={"thinkingConfig": {key: raw}})
+    before = req.model_dump()
+    out, mode = w.prepare(req, "models/gemini-3.8-flash")
+    assert mode == "native"
+    assert req.model_dump() == before
+    assert key not in out.generationConfig.thinkingConfig
+    assert out.generationConfig.thinkingConfig["mode"] == 0
+    assert out.generationConfig.thinkingConfig["thinkingBudget"] == 0
+    normalized = normalize_gemini_request(out, "gemini-3.8-flash")
+    assert normalized.generation_config_overrides["thinking_config"] == [0, 0]
+
+    untouched = request(generationConfig={"thinkingConfig": {"thinkingLevel": "high"}})
+    assert w.prepare(untouched, "gemini-3.8-flash")[0] is untouched
+
+
+def test_mid_history_tool_turn_order_rejected():
+    bad = request(
+        contents=[
+            {"role": "user", "parts": [{"text": "start"}]},
+            {"role": "model", "parts": [{"text": "chatter"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "lookup", "id": "1"}}]},
+            {
+                "role": "tool",
+                "parts": [
+                    {"functionResponse": {"name": "lookup", "id": "1", "response": {"ok": True}}}
+                ],
+            },
+            {"role": "user", "parts": [{"text": "next"}]},
+        ]
+    )
+    with pytest.raises(w.HTTPException, match="工具调用顺序异常") as exc:
+        w.prepare(bad, MODEL)
+    assert exc.value.status_code == 400
+
+    good = request(
+        contents=[
+            {"role": "user", "parts": [{"text": "start"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "lookup", "id": "1"}}]},
+            {
+                "role": "tool",
+                "parts": [
+                    {"functionResponse": {"name": "lookup", "id": "1", "response": {"ok": True}}}
+                ],
+            },
+            {"role": "model", "parts": [{"functionCall": {"name": "lookup", "id": "2"}}]},
+            {
+                "role": "tool",
+                "parts": [
+                    {"functionResponse": {"name": "lookup", "id": "2", "response": {"ok": True}}}
+                ],
+            },
+        ]
+    )
+    assert w.prepare(good, MODEL)[0] is good

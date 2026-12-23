@@ -74,19 +74,7 @@ function summary(data) {
     by_binding:data.by_binding.map(row => ({binding:number(row.binding), ...model(row)}))};
 }
 
-const groups=['family01','family02'];
-function roster(){
-  const data=JSON.parse(fs.readFileSync(process.env.CREDENTIALS_DIRECTORY+'/family-roster','utf8'));
-  const ids=new Set();
-  for(const group of groups){
-    if(!Array.isArray(data[group])||![5,6].includes(data[group].length))throw Error('invalid roster');
-    for(const {id,name} of data[group]){
-      if(!Number.isSafeInteger(id)||id<=1||ids.has(id)||typeof name!=='string'||!name.trim())throw Error('invalid member');
-      ids.add(id);
-    }
-  }
-  return data;
-}
+const {GROUPS: groups, loadRoster: roster} = require('./family-roster');
 async function dashboard(port,signal,members){
   const views=await Promise.all(groups.map(async group=>{
     try{
@@ -150,6 +138,157 @@ function handler(authPort, usagePort, key) {
   };
 }
 
+function readJsonBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const parts = [];
+    let bytes = 0;
+    let settled = false;
+    req.on('data', chunk => {
+      if (settled) return;
+      bytes += chunk.length;
+      if (bytes > maxBytes) {
+        settled = true;
+        req.resume();
+        return reject(new FamilyError(413, '凭据内容超出 256KB 限制'));
+      }
+      parts.push(chunk);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      try {
+        resolve(JSON.parse(Buffer.concat(parts).toString('utf8')));
+      } catch {
+        reject(new FamilyError(400, '请求体 JSON 格式无效'));
+      }
+    });
+    req.on('error', err => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+}
+
+function cookiesHandler(authPort, usagePort, key, opts = {}) {
+  const windowMs = opts.windowMs ?? 300000;
+  const maxAttempts = opts.maxAttempts ?? 3;
+  const adminMaxAttempts = opts.adminMaxAttempts ?? 10;
+  const maxBytes = opts.maxBytes ?? 256 * 1024;
+  const timeoutMs = opts.timeoutMs ?? 25000;
+  const attempts = new Map();
+
+  return async (req, res) => {
+    function send(status, data, extraHeaders = {}) {
+      if (res.destroyed) return;
+      res.writeHead(status, {'Content-Type':'application/json; charset=utf-8',
+        'Cache-Control':'private, no-store', 'X-Content-Type-Options':'nosniff',
+        'Cross-Origin-Resource-Policy':'same-origin', ...extraHeaders});
+      res.end(JSON.stringify(data));
+    }
+    if (key === null) return send(503, {error:'凭据更新服务配置不可用'});
+    if (!key) return send(404, {error:'接口未启用'});
+    if (req.method !== 'POST') return send(405, {error:'只支持 POST'});
+    if (req.headers['sec-fetch-site'] && !['same-origin','none'].includes(req.headers['sec-fetch-site'])) {
+      return send(403, {error:'请从本站访问'});
+    }
+    if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) {
+      return send(415, {error:'仅支持 JSON 请求'});
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    res.once('close', () => controller.abort());
+    try {
+      const {member,admin,group,role} = await identity(req, authPort, controller.signal);
+      const members = process.env.FAMILY_PANEL_SOCKET ? roster() : null;
+      if (!admin && members && (role !== 1 || !groups.includes(group) || !members[group].some(m => String(m.id) === member))) {
+        throw new FamilyError(403, '未加入此家庭组');
+      }
+
+      const now = Date.now();
+      const bucketKey = admin ? 'admin:1' : (members ? group : 'single') + ':' + member;
+      const limit = admin ? adminMaxAttempts : maxAttempts;
+      const recent = (attempts.get(bucketKey) || []).filter(ts => now - ts < windowMs);
+      if (recent.length >= limit) {
+        const waitSec = Math.max(1, Math.ceil((windowMs - (now - recent[0])) / 1000));
+        attempts.set(bucketKey, recent);
+        return send(429, {error:'操作过于频繁，请稍后再试'}, {'Retry-After': String(waitSec)});
+      }
+      recent.push(now);
+      attempts.set(bucketKey, recent);
+
+      const parsed = await readJsonBody(req, maxBytes);
+      if (!parsed || typeof parsed !== 'object' || typeof parsed.cookies !== 'string' || !parsed.cookies.trim()) {
+        throw new FamilyError(400, '请填写或选择有效的 Cookies 内容');
+      }
+      let targetEndpoint, targetPath, targetHeaders;
+      if (admin) {
+        let targetGroup;
+        if (members) {
+          if (!groups.includes(parsed.group)) throw new FamilyError(400, '请指定有效的家庭组');
+          targetGroup = parsed.group;
+          if (!Number.isInteger(parsed.slot) || parsed.slot < 1 || parsed.slot > members[targetGroup].length) {
+            throw new FamilyError(400, '槽位编号无效');
+          }
+        } else {
+          if (parsed.group !== undefined && parsed.group !== null && parsed.group !== '') {
+            throw new FamilyError(400, '请指定有效的家庭组');
+          }
+          if (!Number.isInteger(parsed.slot) || parsed.slot < 1 || parsed.slot > 10) {
+            throw new FamilyError(400, '槽位编号无效');
+          }
+        }
+        const second = Boolean(members && targetGroup === 'family02');
+        const ctrlKey = fs.readFileSync(
+          process.env.CREDENTIALS_DIRECTORY + '/family-control' + (second ? '-02' : ''),
+          'utf8'
+        ).trim();
+        targetEndpoint = second ? process.env.FAMILY_PANEL_SOCKET : usagePort;
+        targetPath = '/api/family/control/' + parsed.slot + '/cookies';
+        targetHeaders = {'x-family-control': ctrlKey, 'content-type': 'application/json'};
+      } else {
+        const second = Boolean(members && group === 'family02');
+        const channel = second
+          ? fs.readFileSync(process.env.CREDENTIALS_DIRECTORY + '/family-channel-02', 'utf8').trim()
+          : key;
+        targetEndpoint = second ? process.env.FAMILY_PANEL_SOCKET : usagePort;
+        targetPath = '/api/family/me/cookies';
+        targetHeaders = {'x-family-member': member, 'x-goog-api-key': channel, 'content-type': 'application/json'};
+      }
+      const payload = JSON.stringify({cookies: parsed.cookies});
+      const {status, body} = await readLocal(
+        targetEndpoint,
+        targetPath,
+        targetHeaders,
+        controller.signal,
+        payload,
+        true
+      );
+      if (status === 200) {
+        return send(200, {
+          ok: true,
+          cookie_count: number(body?.cookie_count),
+          health: device.health(body?.health)
+        });
+      }
+      if (status === 400 || status === 403 || status === 409) {
+        const fallback = status === 400 ? '凭据验证未通过' : status === 403 ? '无权更新此账号凭据' : '账号或线路状态已变化，请刷新重试';
+        const detail = typeof body?.detail === 'string' && body.detail.trim()
+          ? body.detail.trim().slice(0, 200)
+          : fallback;
+        throw new FamilyError(status, detail);
+      }
+      if (status === 422) throw new FamilyError(400, '凭据格式无效或超出大小限制');
+      throw new Error('self-import unavailable');
+    } catch (err) {
+      if (err instanceof FamilyError) return send(err.status, {error: err.message});
+      send(503, {error:'暂时无法更新凭据，请稍后重试'});
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
 function configure(authPort) {
   if (!process.env.FAMILY_USAGE_PORT) return handler(authPort);
   const port = Number(process.env.FAMILY_USAGE_PORT);
@@ -166,4 +305,20 @@ function configure(authPort) {
   return handler(authPort, port, null);
 }
 
-module.exports = {configure, handler};
+function configureCookies(authPort) {
+  if (!process.env.FAMILY_USAGE_PORT) return cookiesHandler(authPort);
+  const port = Number(process.env.FAMILY_USAGE_PORT);
+  try {
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || !process.env.CREDENTIALS_DIRECTORY) {
+      throw new Error('Invalid family cookies configuration');
+    }
+    const key = fs.readFileSync(process.env.CREDENTIALS_DIRECTORY + '/family-channel','utf8').trim();
+    if (key) return cookiesHandler(authPort, port, key);
+  } catch {
+    // 自助续期配置异常时保留原有模型入口。
+  }
+  console.error('Family cookies renewal unavailable: check port and systemd credential');
+  return cookiesHandler(authPort, port, null);
+}
+
+module.exports = {configure, handler, configureCookies, cookiesHandler};

@@ -135,3 +135,27 @@ def test_production_capacity_six_exclusive_and_expand(tmp_path, monkeypatch):
     with b.acquire(12) as binding:
         assert binding.slot == 6 and binding.account == "account6" and not binding.shared
     b.close()
+
+
+def test_production_refuses_slot_capacity_downgrade(monkeypatch, tmp_path):
+    from aistudio_api.family.bindings import Bindings
+
+    monkeypatch.setenv("FAMILY_PROFILE", "production")
+    monkeypatch.setenv("FAMILY_CAPACITY", "6")
+    db_path = tmp_path / "family6.db"
+    b6 = Bindings(db_path)
+    b6.bind(6, 12, "account6")
+    b6.close()
+
+    monkeypatch.setenv("FAMILY_CAPACITY", "5")
+    with pytest.raises(ValueError, match="capacity mismatch"):
+        Bindings(db_path)
+
+    monkeypatch.delenv("FAMILY_CAPACITY")
+    with pytest.raises(ValueError, match="capacity mismatch"):
+        Bindings(db_path)
+
+    monkeypatch.setenv("FAMILY_CAPACITY", "6")
+    reopened = Bindings(db_path)
+    assert reopened.members() == [12]
+    reopened.close()

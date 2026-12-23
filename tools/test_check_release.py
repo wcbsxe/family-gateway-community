@@ -39,6 +39,11 @@ class ReleaseTests(unittest.TestCase):
         self.assertIsNone(detect("127.0.0.1 admin@example.org"))
         self.assertIsNotNone(detect("LOCAL-ONLY", ["local-only"]))
 
+    def test_private_configuration(self):
+        self.assertEqual(detect("IdentityFile " + "demo-path"), "SSH host config")
+        bundle = '{"cookies":[{"name":"test","value":"' + "a" * 30 + '"}]}'
+        self.assertEqual(detect(bundle), "login bundle")
+
     def test_binary(self):
         with self.assertRaises(ValueError):
             check_text("docs/doc.md", b"test\x00", [])
