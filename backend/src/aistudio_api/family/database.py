@@ -116,6 +116,12 @@ def open_database(path: Path) -> sqlite3.Connection:
             partial_tokens INTEGER NOT NULL, PRIMARY KEY(request_id,seq),
             FOREIGN KEY(request_id,seq) REFERENCES attempts(request_id,seq)
         );
+        CREATE TABLE IF NOT EXISTS attempt_estimates (
+            request_id TEXT NOT NULL, seq INTEGER NOT NULL,
+            est_input_tokens INTEGER NOT NULL CHECK(est_input_tokens >= 0),
+            PRIMARY KEY(request_id,seq),
+            FOREIGN KEY(request_id,seq) REFERENCES attempts(request_id,seq)
+        );
         CREATE INDEX IF NOT EXISTS by_request_time ON requests(started_ns);
         CREATE VIEW IF NOT EXISTS usage_by_attempt AS
             SELECT r.node,b.member,b.slot,b.account,r.binding,r.model,r.streaming,r.complete,a.*

@@ -15,6 +15,29 @@ DEFAULT_CONFIG = (
     Path(__file__).resolve().parents[3] / "defaults/family_quota_pools.toml"
 )
 
+ESTIMATE_MIN_WAIT_NS = 10 * 1_000_000_000
+ESTIMATE_EXCLUDED_OUTCOMES = (
+    "daily_request",
+    "daily_token",
+    "daily_unknown",
+    "rate_limited",
+)
+ESTIMATE_QUEUE_OUTCOMES = (
+    "overloaded",
+    "timeout",
+    "stream_interrupted",
+    "interrupted",
+)
+
+
+def has_attempt_estimates(db: sqlite3.Connection) -> bool:
+    return (
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempt_estimates'"
+        ).fetchone()
+        is not None
+    )
+
 
 @dataclass(frozen=True)
 class Reference:
@@ -144,19 +167,41 @@ class QuotaPools:
             end_ms * 1_000_000,
         )
         # 请求和派发分别切窗。一次生成可以跨周期，也可能没有派发。
+        est_join = (
+            "LEFT JOIN attempt_estimates est ON est.request_id=b.request_id AND est.seq=b.seq"
+            if has_attempt_estimates(db)
+            else ""
+        )
+        est_col = "est.est_input_tokens" if est_join else "NULL"
         rows = db.execute(
             f"""
-            SELECT b.account,r.model,r.started_ns,r.state,NULL,NULL,NULL,NULL
+            SELECT b.account,r.model,r.started_ns,r.state,NULL,NULL,NULL,NULL,NULL,NULL,NULL
             FROM requests r JOIN bindings b ON b.version=r.binding
             WHERE {scope} AND r.started_ns>=? AND r.started_ns<?
             UNION ALL
-            SELECT b.account,b.model,b.started_ns,b.state,b.round,b.retry,b.input_tokens,b.output_tokens
-            FROM usage_by_attempt b WHERE {scope} AND b.started_ns>=? AND b.started_ns<?
+            SELECT b.account,b.model,b.started_ns,b.state,b.round,b.retry,
+                   b.input_tokens,b.output_tokens,b.ended_ns,ae.outcome,{est_col}
+            FROM usage_by_attempt b
+            LEFT JOIN attempt_events ae ON ae.request_id=b.request_id AND ae.seq=b.seq
+            {est_join}
+            WHERE {scope} AND b.started_ns>=? AND b.started_ns<?
         """,
             args + args,
         )
         groups = defaultdict(Counter)
-        for aid, model, stamp, state, number, retry, inputs, outputs in rows:
+        for (
+            aid,
+            model,
+            stamp,
+            state,
+            number,
+            retry,
+            inputs,
+            outputs,
+            ended_ns,
+            outcome,
+            est_tokens,
+        ) in rows:
             counts = groups[aid, self.resolve(model, stamp)]
             if number is None:
                 counts["requests"] += 1
@@ -169,6 +214,20 @@ class QuotaPools:
             if state == "unknown" and (inputs is not None or outputs is not None):
                 counts["partial"] += 1
                 counts["partial_tokens"] += (inputs or 0) + (outputs or 0)
+            elif (
+                state == "unknown"
+                and inputs is None
+                and outputs is None
+                and est_tokens is not None
+                and est_tokens > 0
+            ):
+                outcome_val = outcome or "unknown"
+                if outcome_val not in ESTIMATE_EXCLUDED_OUTCOMES and (
+                    outcome_val in ESTIMATE_QUEUE_OUTCOMES
+                    or (ended_ns is not None and (ended_ns - stamp) >= ESTIMATE_MIN_WAIT_NS)
+                ):
+                    counts["estimated_unknown"] += 1
+                    counts["estimated_unknown_tokens"] += est_tokens
             if state == "reported":
                 counts["input_tokens"] += inputs
                 counts["output_tokens"] += outputs

@@ -25,7 +25,14 @@ function number(value) {
 function partial(row) {
   const count = number(row.partial === undefined ? 0 : row.partial);
   if (count > row.unknown) throw new Error('invalid partial count');
-  return {partial:count, partial_tokens:number(row.partial_tokens === undefined ? 0 : row.partial_tokens)};
+  const estCount = number(row.estimated_unknown === undefined ? 0 : row.estimated_unknown);
+  if (estCount > row.unknown - count) throw new Error('invalid estimated_unknown count');
+  return {
+    partial:count,
+    partial_tokens:number(row.partial_tokens === undefined ? 0 : row.partial_tokens),
+    estimated_unknown:estCount,
+    estimated_unknown_tokens:number(row.estimated_unknown_tokens === undefined ? 0 : row.estimated_unknown_tokens)
+  };
 }
 function counts(row) {
   const result = {};
@@ -42,7 +49,15 @@ function allowed(value, choices) {
   return value;
 }
 function limits(row) {
-  return {requests:number(row.requests), tokens:number(row.tokens)};
+  const requests = number(row.requests);
+  const tokens = number(row.tokens);
+  return {requests, tokens};
+}
+function remainingLimits(row) {
+  const base = limits(row);
+  const conservative = row.conservative_tokens === undefined ? base.tokens : number(row.conservative_tokens);
+  if (conservative > base.tokens) throw new Error('invalid conservative_tokens');
+  return {...base, conservative_tokens:conservative};
 }
 function quota(data) {
   const w = data.window;
@@ -57,10 +72,18 @@ function quota(data) {
     }
     const ref = row.reference;
     const cd = row.daily_cooldown;
+    const poolEst = number(row.estimated_unknown === undefined ? 0 : row.estimated_unknown);
+    const poolUnreceipted = row.unreceipted === undefined ? poolEst : number(row.unreceipted);
+    if (poolEst > poolUnreceipted) throw new Error('invalid estimated_unknown count');
+    const poolPending = number(row.pending === undefined ? 0 : row.pending);
     pools[name] = {personal, incomplete:allowed(row.incomplete,[true,false]),
+      unreceipted:poolUnreceipted,
+      pending:poolPending,
+      estimated_unknown:poolEst,
+      estimated_unknown_tokens:number(row.estimated_unknown_tokens === undefined ? 0 : row.estimated_unknown_tokens),
       reference:ref === null ? null : {...limits(ref),source:allowed(ref.source,['community']),
         enforcement:allowed(ref.enforcement,['advisory'])},
-      estimated_remaining:ref === null ? null : limits(row.estimated_remaining),
+      estimated_remaining:ref === null ? null : remainingLimits(row.estimated_remaining),
       daily_cooldown:cd === null ? null : {until_ms:number(cd.until_ms),
         scope:allowed(cd.scope,['account','pool']),dimension:allowed(cd.dimension,['request','token','unknown']),
         source:allowed(cd.source,['scheduler','upstream_retry'])}};
@@ -236,6 +259,7 @@ function cookiesHandler(authPort, usagePort, key, opts = {}) {
     if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) {
       return send(415, {error:'仅支持 JSON 请求'});
     }
+    const startedAt = Date.now();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     res.once('close', () => controller.abort());
@@ -296,7 +320,13 @@ function cookiesHandler(authPort, usagePort, key, opts = {}) {
         targetPath = '/api/family/me/cookies';
         targetHeaders = {'x-family-member': member, 'x-goog-api-key': channel, 'content-type': 'application/json'};
       }
-      const payload = JSON.stringify({cookies: parsed.cookies});
+      const remainingTotal = timeoutMs - (Date.now() - startedAt);
+      if (remainingTotal <= 500) {
+        throw new FamilyError(503, '请求处理超时，请稍后重试');
+      }
+      const reserveMs = Math.min(opts.relayReserveMs ?? 2000, Math.floor(remainingTotal / 3));
+      const budgetMs = Math.max(500, Math.min(30000, Math.floor(remainingTotal - reserveMs)));
+      const payload = JSON.stringify({cookies: parsed.cookies, budget_ms: budgetMs});
       const {status, body} = await readLocal(
         targetEndpoint,
         targetPath,
@@ -314,8 +344,11 @@ function cookiesHandler(authPort, usagePort, key, opts = {}) {
           health: device.health(body?.health)
         });
       }
-      if (status === 400 || status === 403 || status === 409) {
-        const fallback = status === 400 ? '凭据验证未通过' : status === 403 ? '无权更新此账号凭据' : '账号或线路状态已变化，请刷新重试';
+      if (status === 400 || status === 403 || status === 409 || status === 504) {
+        const fallback = status === 400 ? '凭据验证未通过'
+          : status === 403 ? '无权更新此账号凭据'
+          : status === 409 ? '账号或线路状态已变化，请刷新重试'
+          : '核对 Google 账号超时，请稍后重试';
         const detail = typeof body?.detail === 'string' && body.detail.trim()
           ? body.detail.trim().slice(0, 200)
           : fallback;

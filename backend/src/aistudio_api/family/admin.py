@@ -63,7 +63,11 @@ def health(db, account, stats, has_file):
         if wait > 0:
             deadlines[model] = round((now + wait) * 1000)
     try:
-        since = int(datetime.fromisoformat(account.last_used).timestamp() * 1e9)
+        dt = datetime.fromisoformat(account.last_used)
+        since = (
+            int(dt.replace(microsecond=0).timestamp()) * 1_000_000_000
+            + dt.microsecond * 1_000
+        )
     except (TypeError, ValueError, OverflowError, OSError):
         since = None
     # Import or activation advances last_used. Ignore successes predating it.

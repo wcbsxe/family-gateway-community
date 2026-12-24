@@ -87,7 +87,11 @@ def test_shared(ledger):
     r = result["pools"][FLASH]
     assert r["personal"]["total_tokens"] == 15
     assert r["personal"]["unknown"] == 0 and r["incomplete"]
-    assert r["estimated_remaining"] == {"requests": 97, "tokens": 25000000 - 50}
+    assert r["estimated_remaining"] == {
+        "requests": 97,
+        "tokens": 25000000 - 50,
+        "conservative_tokens": 25000000 - 50,
+    }
     ledger.pause(1)
     ledger.bind(1, 1, "new")
     r = read(ledger)["pools"][FLASH]
@@ -208,3 +212,43 @@ def test_late_success_preserves_daily_deadline(monkeypatch):
     assert restored.is_available(OLD)
     entry.cooldown_until = time.time() - 1
     assert stats.is_available(FLASH)
+
+
+def test_estimated_unknown_conservative_remaining_layered(ledger):
+    """Item 1 (方案一): main remaining excludes estimates; conservative_tokens deducts them clamped at 0."""
+    pools = QuotaPools.load()
+    pools.references[FLASH, "Pro"] = Reference(100, 1000)
+    record(ledger, 1, 200)  # total_tokens = 205
+    with ledger.acquire(2) as binding:
+        u = Usage(ledger.db, binding.version)
+        u.start(FLASH, True, False)
+        u.round = 1
+        u.dispatch(est_input_tokens=600)
+        u.outcome = "overloaded"
+        u.finish("unknown")
+        u.close()
+    # Member 1 sees account-level estimated_unknown_tokens=600, personal=0
+    r1 = read(ledger, member=1, pools=pools)["pools"][FLASH]
+    assert r1["personal"]["estimated_unknown"] == 0
+    assert r1["personal"]["estimated_unknown_tokens"] == 0
+    assert r1["estimated_unknown"] == 1
+    assert r1["estimated_unknown_tokens"] == 600
+    assert r1["estimated_remaining"] == {
+        "requests": 98,
+        "tokens": 1000 - 205,
+        "conservative_tokens": 1000 - 205 - 600,
+    }
+    # Clamp at 0 when estimates exceed remaining
+    with ledger.acquire(2) as binding:
+        u = Usage(ledger.db, binding.version)
+        u.start(FLASH, True, False)
+        u.round = 1
+        u.dispatch(est_input_tokens=5000)
+        u.outcome = "timeout"
+        u.finish("unknown")
+        u.close()
+    r2 = read(ledger, member=2, pools=pools)["pools"][FLASH]
+    assert r2["personal"]["estimated_unknown"] == 2
+    assert r2["personal"]["estimated_unknown_tokens"] == 5600
+    assert r2["estimated_remaining"]["tokens"] == 1000 - 205
+    assert r2["estimated_remaining"]["conservative_tokens"] == 0

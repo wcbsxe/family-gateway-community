@@ -132,14 +132,14 @@ test('失效时自动展开原号续期区，提交与清空会立即清除输�
   vm.runInNewContext(script,ctx);
   await nodes.refresh.onclick();
   assert.equal(nodes.renewBox.open,true);
-  nodes.cookieInput.value='demo=fixture';
+  nodes.cookieInput.value='demo=fixture1';
   await nodes.cookieSubmit.onclick();
   assert.equal(nodes.cookieInput.value,'');
   assert.equal(posted.length,1);
-  assert.deepEqual(posted[0],{cookies:'demo=fixture'});
+  assert.deepEqual(posted[0],{cookies:'demo=fixture1'});
   assert.match(nodes.cookieMsg.textContent,/已保存 2 条/);
   assert.match(nodes.cookieMsg.textContent,/3\.5 Flash Lite/);
-  nodes.cookieInput.value='demo=fixture';
+  nodes.cookieInput.value='demo=fixture2';
   document.hidden=true;
   events.visibilitychange();
   assert.equal(nodes.cookieInput.value,'');
@@ -176,10 +176,10 @@ test('管理员线路展开区支持免密钥快速续期原号 Cookies 并自�
   assert.equal(renewBoxes[0].open,true);
   const area=find(n=>n.tag==='textarea')[0];
   const goBtn=find(n=>n.tag==='button'&&n.textContent==='验证并续期')[0];
-  area.value='demo=fixture';
+  area.value='demo=fixture-admin';
   await goBtn.onclick();
   assert.equal(area.value,'');
-  assert.deepEqual(posted,[{group:'family01',slot:1,cookies:'demo=fixture'}]);
+  assert.deepEqual(posted,[{group:'family01',slot:1,cookies:'demo=fixture-admin'}]);
   assert.match(alerts[0],/已保存 3 条/);
   assert.match(alerts[0],/3\.5 Flash Lite/);
 });
@@ -211,4 +211,91 @@ test('成员与管理员视图在拥挤时展示提示条，无拥挤或隐藏�
   ctx.clear();
   assert.equal(nodes.congestion.hidden,true);
   assert.equal(nodes.congestion.children.length,0);
+});
+
+test('成员与管理员续期前明确提示 3.5 Flash Lite 真实测试与额度消耗（含已暂停槽位）',()=>{
+  const html=fs.readFileSync(require.resolve('../family.html'),'utf8');
+  const renewMatch=html.match(/<details id="renewBox"[\s\S]*?<\/details>/);
+  assert.ok(renewMatch,'missing #renewBox');
+  assert.match(renewMatch[0],/3\.5 Flash Lite/);
+  assert.match(renewMatch[0],/额度|消耗/);
+
+  const nodes={};
+  const node=(tag='')=>({tag,hidden:false,style:{},value:'',open:false,children:[],append(n){this.children.push(n);return n},
+    setAttribute(){},replaceChildren(){this.textContent='';this.children=[]}});
+  const document={hidden:false,getElementById:id=>nodes[id]??=node(),createElement:node,addEventListener(){}};
+  const ctx={document,window:document};
+  vm.runInNewContext(script,ctx);
+  const text=n=>[n.textContent,...(n.children||[]).map(text)].join(' ');
+  const find=pred=>{
+    const hit=[];
+    const walk=n=>{if(pred(n))hit.push(n);for(const c of n.children||[])walk(c)};
+    walk(nodes.admin);
+    return hit;
+  };
+  ctx.renderAdmin({groups:[{group:'family01',capacity:5,paired:false,
+    accounts:[{id:'a1',tier:'Ultra',ready:true,enabled:true,health:{state:'expired',cooldowns:{}}},{id:'a2',tier:'Ultra',ready:true,enabled:true,health:{state:'ok',cooldowns:{}}}],
+    lines:[
+      {slot:1,name:'Alpha',version:1,account:'a1',shared:false,paused:true,active:0,draining:false,quota:{window:{reset_ms:1},pools:{}}},
+      {slot:2,name:'Beta',version:1,account:'a2',shared:false,paused:false,active:0,draining:false,quota:{window:{reset_ms:1},pools:{}}}
+    ]}]});
+  const boxes=find(n=>n.className==='renew adminrenew');
+  assert.equal(boxes.length,2);
+  for(const box of boxes){
+    const content=text(box);
+    assert.match(content,/3\.5 Flash Lite/);
+    assert.match(content,/额度|消耗/);
+  }
+});
+
+test('排队无回执估算在成员与管理员视图分层展示，清晰区分范围与子集且不改变主剩余进度条',()=>{
+  const nodes={};
+  const node=(tag='')=>({tag,hidden:false,style:{},value:'',open:false,children:[],append(n){this.children.push(n);return n},
+    setAttribute(){},replaceChildren(){this.textContent='';this.children=[]}});
+  const document={hidden:false,getElementById:id=>nodes[id]??=node(),createElement:node,addEventListener(){}};
+  const ctx={document,window:document};
+  vm.runInNewContext(script,ctx);
+  const text=n=>[n.textContent,...(n.children||[]).map(text)].join(' ');
+  const pool={
+    personal:{attempts:4,reported:0,partial:0,partial_tokens:0,pending:1,unknown:3,
+      estimated_unknown:2,estimated_unknown_tokens:125000,input_tokens:0,output_tokens:0,total_tokens:0},
+    incomplete:true,
+    unreceipted:3,
+    pending:1,
+    estimated_unknown:2,
+    estimated_unknown_tokens:125000,
+    reference:{requests:100,tokens:1000000,source:'community',enforcement:'advisory'},
+    estimated_remaining:{requests:96,tokens:1000000,conservative_tokens:875000},
+    daily_cooldown:null
+  };
+  const baseTotals={attempts:4,requests:4,not_sent:0,retries:0,continuations:0,reported:0,unknown:3,pending:1,
+    partial:0,partial_tokens:0,estimated_unknown:2,estimated_unknown_tokens:125000,
+    total_tokens:0,input_tokens:0,output_tokens:0,cached_tokens:0,thinking_tokens:0};
+  ctx.render({shared:false,health:{state:'ok',cooldowns:{}},quota:{window:{reset_ms:1},pools:{'gemini-4-carbon':pool}},
+    totals:baseTotals}, {id:2});
+  const memberText=text(nodes.cards);
+  assert.match(memberText,/Token 剩余 1,000,000/);
+  assert.match(memberText,/3 次没有用量回执（其中 2 次按输入估算约 12\.5 万 Token，另 1 次未纳入估算）/);
+  assert.match(memberText,/当前账号有 3 次没有用量回执，其中 2 次按输入估算约 12\.5 万 Token，另 1 次未纳入估算，另有 1 次待确认；扣除估算后保守剩余约 87\.5 万 Token（仍含未估算或待确认消耗，实际剩余可能偏低）。/);
+  assert.doesNotMatch(memberText,/另有 2 次排队无回执/);
+
+  // 共享账号场景：个人 0 无用量、账号级有 3 次无回执（2 次估算），不跨范围相减
+  const sharedPool={
+    ...pool,
+    personal:{attempts:1,reported:1,partial:0,partial_tokens:0,pending:0,unknown:0,
+      estimated_unknown:0,estimated_unknown_tokens:0,input_tokens:10,output_tokens:5,total_tokens:15},
+  };
+  ctx.render({shared:true,health:{state:'ok',cooldowns:{}},quota:{window:{reset_ms:1},pools:{'gemini-4-carbon':sharedPool}},
+    totals:{...baseTotals,attempts:1,reported:1,unknown:0,pending:0,estimated_unknown:0,estimated_unknown_tokens:0,total_tokens:15}}, {id:2});
+  const sharedText=text(nodes.cards);
+  assert.match(sharedText,/无用量 0 次/);
+  assert.match(sharedText,/当前共享账号有 3 次没有用量回执，其中 2 次按输入估算约 12\.5 万 Token，另 1 次未纳入估算，另有 1 次待确认/);
+
+  ctx.renderAdmin({groups:[{group:'family01',capacity:5,paired:false,
+    accounts:[{id:'a1',tier:'Ultra',ready:true,enabled:true,health:{state:'ok',cooldowns:{}}}],
+    lines:[{slot:1,name:'Alpha',version:1,account:'a1',shared:false,paused:false,active:0,draining:false,
+      quota:{window:{reset_ms:1},pools:{'gemini-4-carbon':pool}}}]}]});
+  const adminText=text(nodes.admin);
+  assert.match(adminText,/当前账号有 3 次没有用量回执，其中 2 次按输入估算约 12\.5 万 Token，另 1 次未纳入估算，另有 1 次待确认；扣除估算后保守剩余约 87\.5 万 Token（仍含未估算或待确认消耗，实际剩余可能偏低）。/);
+  assert.match(adminText,/3 次没有用量回执（其中 2 次按输入估算约 12\.5 万 Token，另 1 次未纳入估算）/);
 });

@@ -260,13 +260,13 @@ test('自助原号续期按组隔离、限流、校验格式且不泄露内部�
   user.id = 1; user.role = 100; user.group = 'default';
   assert.equal((await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({cookies: 'demo=fixture'})})).status, 400);
   assert.equal((await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({group: 'family02', slot: 9, cookies: 'demo=fixture'})})).status, 400);
-  const adminOk2 = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({group: 'family02', slot: 2, cookies: 'demo=fixture'})});
+  const adminOk2 = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({group: 'family02', slot: 2, cookies: 'demo=fixture-admin'})});
   assert.equal(adminOk2.status, 200);
   assert.deepEqual(await adminOk2.json(), {ok: true, cookie_count: 3, verified: true, verify_note: '已验证', health: {state: 'ok', cooldowns: {}}});
   assert.equal(seen[0][0], 'b');
   assert.equal(seen[0][1], '/api/family/control/2/cookies');
   assert.equal(seen[0][4], 'ctrl-two');
-  const adminOk1 = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({group: 'family01', slot: 3, cookies: 'demo=fixture'})});
+  const adminOk1 = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({group: 'family01', slot: 3, cookies: 'demo=fixture-admin1'})});
   assert.equal(adminOk1.status, 200);
   assert.equal(seen[1][0], 'a');
   assert.equal(seen[1][1], '/api/family/control/3/cookies');
@@ -279,7 +279,7 @@ test('自助原号续期按组隔离、限流、校验格式且不泄露内部�
 
   // Valid group 2 renewal -> goes to unix socket/pipe, strips secret
   user.id = 7; user.role = 1; user.group = 'family02';
-  const ok = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({cookies: 'demo=fixture'})});
+  const ok = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({cookies: 'demo=fixture1'})});
   assert.equal(ok.status, 200);
   const okBody = await ok.json();
   assert.deepEqual(okBody, {ok: true, cookie_count: 3, verified: true, verify_note: '已验证', health: {state: 'ok', cooldowns: {}}});
@@ -292,19 +292,19 @@ test('自助原号续期按组隔离、限流、校验格式且不泄露内部�
   // 403 detail passthrough
   replyStatus = 403;
   replyBody = {detail: '该 Cookies 与当前绑定的 Google 账号不一致'};
-  const mismatch = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({cookies: 'demo=fixture'})});
+  const mismatch = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({cookies: 'demo=fixture2'})});
   assert.equal(mismatch.status, 403);
   assert.match((await mismatch.json()).error, /不一致/);
 
   // 500 -> generic 503
   replyStatus = 500;
   replyBody = {detail: 'internal-secret-error'};
-  const err503 = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({cookies: 'demo=fixture'})});
+  const err503 = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({cookies: 'demo=fixture3'})});
   assert.equal(err503.status, 503);
   assert.ok(!(await err503.text()).includes('internal-secret-error'));
 
   // 4th attempt within window -> 429 + Retry-After
-  const limited = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({cookies: 'demo=fixture'})});
+  const limited = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({cookies: 'demo=fixture4'})});
   assert.equal(limited.status, 429);
   assert.ok(Number(limited.headers.get('retry-after')) >= 1);
 
@@ -355,4 +355,141 @@ test('拥挤感知白名单过滤异常字段，跨组匿名合并且单次或�
   });
   // Stale (>10m) is suppressed
   assert.deepEqual(mergeCongestion(cache, null, null, now + 11 * 60_000).models, {});
+});
+
+test('续期中继扣除前置认证耗时并传递可信 budget_ms 给后端，忽略客户端伪造值', async t => {
+  const {cookiesHandler} = require('../family-usage');
+  const auth = await listen(t, (req, res) => {
+    setTimeout(() => {
+      res.writeHead(200, {'content-type': 'application/json'});
+      res.end(JSON.stringify({success: true, data: req.url.endsWith('sessions') ? [{current: true}] : {id: 2, status: 1}}));
+    }, 320);
+  });
+  let receivedPayload = null;
+  const backend = await listen(t, (req, res) => {
+    let raw = '';
+    req.on('data', d => raw += d);
+    req.on('end', () => {
+      receivedPayload = JSON.parse(raw);
+      res.writeHead(200, {'content-type': 'application/json'});
+      res.end(JSON.stringify({ok: true, cookie_count: 1, verified: false, verify_note: '凭据已保存，待验证', health: {state: 'pending', cooldowns: {}}}));
+    });
+  });
+  const port = await listen(t, cookiesHandler(auth, backend, 'one', {timeoutMs: 1500, windowMs: 60000, maxAttempts: 3}));
+  const res = await fetch('http://127.0.0.1:' + port + '/family/api/cookies', {
+    method: 'POST',
+    headers: {'content-type': 'application/json', Authorization: 'Bearer member'},
+    body: JSON.stringify({cookies: 'demo=fixture', budget_ms: 999999}),
+  });
+  assert.equal(res.status, 200);
+  assert.ok(receivedPayload && Number.isInteger(receivedPayload.budget_ms), 'relay must forward integer budget_ms');
+  assert.ok(receivedPayload.budget_ms >= 500 && receivedPayload.budget_ms < 1000,
+    'expected budget_ms to reflect pre-step delay and reserve margin, got ' + receivedPayload.budget_ms);
+  const body = await res.json();
+  assert.equal(body.verified, false);
+  assert.match(body.verify_note, /待验证/);
+});
+
+test('排队无回执估算字段白名单校验、缺省兼容与越界拒绝', async t => {
+  const auth = await listen(t, (req, res) => {
+    const data = req.url.endsWith('/sessions') ? [{current: true}] : {id: 4, status: 1};
+    res.writeHead(200, {'content-type': 'application/json'});
+    res.end(JSON.stringify({success: true, data}));
+  });
+  let payload = null;
+  const usage = await listen(t, (req, res) => {
+    res.writeHead(200, {'content-type': 'application/json'});
+    res.end(JSON.stringify(payload));
+  });
+  const port = await listen(t, handler(auth, usage, 'internal'));
+  const base = 'http://127.0.0.1:' + port + '/family/api/usage';
+  const headers = {Authorization: 'Bearer valid'};
+
+  const makeRow = (extra = {}) => ({
+    requests: 4, not_sent: 0, open_requests: 0, interrupted: 0, attempts: 4, retries: 0,
+    continuations: 0, reported: 1, unknown: 3, pending: 0, input_tokens: 10, output_tokens: 5,
+    partial: 1, partial_tokens: 100, cached_tokens: 0, thinking_tokens: 0, total_tokens: 15,
+    tokens_complete: false, ...extra,
+  });
+
+  // Case 1: valid new fields pass through
+  const row = makeRow({estimated_unknown: 2, estimated_unknown_tokens: 500});
+  payload = {
+    binding: 1, shared: false, start_ms: 1, end_ms: 10, totals: row,
+    health: {state: 'ok', cooldowns: {}},
+    quota: {
+      window: {start_ms: 5, reset_ms: 99, source: 'pacific_midnight_estimate'},
+      pools: {
+        'gemini-4-carbon': {
+          personal: row, incomplete: true, unreceipted: 2, pending: 1,
+          estimated_unknown: 2, estimated_unknown_tokens: 500,
+          reference: {requests: 50, tokens: 2000, source: 'community', enforcement: 'advisory'},
+          estimated_remaining: {requests: 46, tokens: 1885, conservative_tokens: 1385},
+          daily_cooldown: null,
+        },
+      },
+    },
+    models: [{model: 'gemini-4-carbon', ...row}],
+    by_binding: [],
+  };
+  let r = await fetch(base, {headers});
+  assert.equal(r.status, 200);
+  let body = await r.json();
+  assert.equal(body.totals.estimated_unknown, 2);
+  assert.equal(body.totals.estimated_unknown_tokens, 500);
+  assert.equal(body.quota.pools['gemini-4-carbon'].unreceipted, 2);
+  assert.equal(body.quota.pools['gemini-4-carbon'].pending, 1);
+  assert.equal(body.quota.pools['gemini-4-carbon'].estimated_unknown, 2);
+  assert.equal(body.quota.pools['gemini-4-carbon'].estimated_unknown_tokens, 500);
+  assert.equal(body.quota.pools['gemini-4-carbon'].estimated_remaining.conservative_tokens, 1385);
+
+  // Case 2: legacy backend omitting new fields defaults cleanly to 0 / conservative_tokens=tokens
+  const oldRow = makeRow();
+  payload.totals = oldRow;
+  payload.models = [{model: 'gemini-4-carbon', ...oldRow}];
+  payload.quota.pools['gemini-4-carbon'] = {
+    personal: oldRow, incomplete: true,
+    reference: {requests: 50, tokens: 2000, source: 'community', enforcement: 'advisory'},
+    estimated_remaining: {requests: 46, tokens: 1885},
+    daily_cooldown: null,
+  };
+  r = await fetch(base, {headers});
+  assert.equal(r.status, 200);
+  body = await r.json();
+  assert.equal(body.totals.estimated_unknown, 0);
+  assert.equal(body.totals.estimated_unknown_tokens, 0);
+  assert.equal(body.quota.pools['gemini-4-carbon'].unreceipted, 0);
+  assert.equal(body.quota.pools['gemini-4-carbon'].pending, 0);
+  assert.equal(body.quota.pools['gemini-4-carbon'].estimated_unknown, 0);
+  assert.equal(body.quota.pools['gemini-4-carbon'].estimated_remaining.conservative_tokens, 1885);
+
+  // Case 3: estimated_unknown > unknown - partial is rejected
+  const badRow = makeRow({estimated_unknown: 3, estimated_unknown_tokens: 100}); // unknown=3, partial=1 -> max 2
+  payload.totals = badRow;
+  r = await fetch(base, {headers});
+  assert.equal(r.status, 503);
+
+  // Case 4: pool estimated_unknown > unreceipted is rejected
+  payload.totals = row;
+  payload.quota.pools['gemini-4-carbon'] = {
+    personal: row, incomplete: true, unreceipted: 1, pending: 0,
+    estimated_unknown: 2, estimated_unknown_tokens: 500,
+    reference: {requests: 50, tokens: 2000, source: 'community', enforcement: 'advisory'},
+    estimated_remaining: {requests: 46, tokens: 1885, conservative_tokens: 1385},
+    daily_cooldown: null,
+  };
+  r = await fetch(base, {headers});
+  assert.equal(r.status, 503);
+
+  // Case 5: conservative_tokens > tokens is rejected
+  payload.totals = row;
+  payload.quota.pools['gemini-4-carbon'] = {
+    personal: row, incomplete: true, unreceipted: 2, pending: 0,
+    estimated_unknown: 2, estimated_unknown_tokens: 500,
+    reference: {requests: 50, tokens: 2000, source: 'community', enforcement: 'advisory'},
+    estimated_remaining: {requests: 46, tokens: 1885, conservative_tokens: 1900},
+    daily_cooldown: null,
+  };
+  r = await fetch(base, {headers});
+  assert.equal(r.status, 503);
 });

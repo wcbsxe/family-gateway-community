@@ -58,7 +58,7 @@ footer{padding:18px 0 36px}.history{display:grid;grid-template-columns:repeat(4,
 <div id="health" role="status" class="health"></div>
 <details id="renewBox" class="renew">
 <summary>更新我的 Cookies（仅限当前绑定原号）</summary>
-<p>支持 Cookie-Editor 导出的 JSON 数组、单账号 JSON 文件、Netscape 或键值对文本。提交后服务端会核对是否为当前绑定原号，仅原位续期，不接受换绑新号。提交后输入框会立即清空。保存成功后会自动发送一次 3.5 Flash Lite 短请求验证登录状态，可能消耗该账号的额度。</p>
+<p>支持 Cookie-Editor 导出的 JSON 数组、单账号 JSON 文件、Netscape 或键值对文本。提交后服务端会核对是否为当前绑定原号，仅原位续期，不接受换绑新号。保存成功后会使用 3.5 Flash Lite 发送 1 次最小实测请求（消耗极少量该模型额度）；若该模型冷却中或剩余时间不足将跳过测试并保持待验证。提交后输入框会立即清空。</p>
 <textarea id="cookieInput" rows="5" autocomplete="off" spellcheck="false" placeholder="粘贴本人 Google Cookies 文本，或点击下方选择 .json 文件"></textarea>
 <div class="actions">
 <input id="cookieFile" type="file" accept=".json,.txt,application/json,text/plain" hidden>

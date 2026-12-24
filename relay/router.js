@@ -49,20 +49,19 @@ function streamFilter(stats,res,model){
     ended=true;
     if(timer){clearTimeout(timer);timer=null;}
   };
-  // 用 latin1 暂存分块字节，完整收到一行后再按 UTF-8 解析错误正文。
-  function inspectLine(target,line){
-    if(!/^data:\s*\{/.test(line))return;
-    let event;
-    try{event=JSON.parse(Buffer.from(line.slice(5),'latin1').toString('utf8'))}catch{return}
-    if(event?.error){
-      failed=true;stats.streamError=true;
-      stop();
-      const code=Number.isInteger(event.error.code)?event.error.code:null;
-      const msg=typeof event.error.message==='string'?event.error.message:'';
-      target.push('\n');
-      target.push(Buffer.from(sseNoticeChunk(code,msg,model),'utf8'));
-    }else if(hasVisibleDelta(event))sawPayload=true;
-  }
+  const inspectLine=rawLine=>{
+    if(!/^data:\s*\{/.test(rawLine))return null;
+    try{return JSON.parse(Buffer.from(rawLine,'latin1').toString('utf8').slice(5));}catch{return null;}
+  };
+  const failError=(target,event,sep)=>{
+    failed=true;stats.streamError=true;
+    stop();
+    const code=Number.isInteger(event.error.code)?event.error.code:null;
+    const msg=typeof event.error.message==='string'?event.error.message:'';
+    target.push(sep);
+    target.push(Buffer.from(sseNoticeChunk(code,msg,model),'utf8'));
+    pending='';
+  };
   let stream;
   const arm=()=>{
     if(timer){clearTimeout(timer);timer=null;}
@@ -101,8 +100,12 @@ function streamFilter(stats,res,model){
           continue;
         }
         this.push(Buffer.from(line,'latin1'));
-        inspectLine(this,line);
-        if(failed){pending='';break;}
+        const event=inspectLine(line);
+        if(event?.error){
+          failError(this,event,'\n');
+          break;
+        }
+        if(event&&hasVisibleDelta(event))sawPayload=true;
       }
       cb();
     },
@@ -113,10 +116,13 @@ function streamFilter(stats,res,model){
           pending='';
         }else{
           this.push(Buffer.from(pending,'latin1'));
-          this.push('\n');
-          atEventBoundary=false;
-          inspectLine(this,pending);
-          pending='';
+          const event=inspectLine(pending);
+          if(event?.error){
+            failError(this,event,'\n\n');
+          }else{
+            if(event&&hasVisibleDelta(event))sawPayload=true;
+            pending='';
+          }
         }
       }
       if(!failed&&!sawPayload){

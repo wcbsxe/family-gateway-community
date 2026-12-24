@@ -17,6 +17,7 @@ from aistudio_api.family.bindings import Unavailable
 from aistudio_api.family.identity import member_id
 from aistudio_api.family.self_import import (
     MAX_COOKIES_TEXT_CHARS,
+    RENEW_TOTAL_BUDGET_SECONDS,
     SelfImportError,
     renew_member_cookies,
     renew_slot_cookies,
@@ -31,6 +32,7 @@ router = APIRouter(include_in_schema=False)
 
 class SelfCookies(BaseModel):
     cookies: str = Field(..., min_length=1, max_length=MAX_COOKIES_TEXT_CHARS)
+    budget_ms: int | None = Field(default=None, ge=500, le=30000)
 
 
 def _bridge(request: Request) -> bytes:
@@ -87,6 +89,16 @@ async def admin_renew_slot_cookies(
         raise HTTPException(400, "槽位编号无效")
     response.headers["Cache-Control"] = "private, no-store"
     try:
+        if payload.budget_ms is not None:
+            return await renew_slot_cookies(
+                family,
+                runtime_state,
+                slot,
+                payload.cookies,
+                budget_seconds=min(
+                    payload.budget_ms / 1000.0, RENEW_TOTAL_BUDGET_SECONDS
+                ),
+            )
         return await renew_slot_cookies(
             family, runtime_state, slot, payload.cookies
         )
@@ -164,6 +176,16 @@ async def renew_my_cookies(
     member = member_id(request, family.key)
     response.headers["Cache-Control"] = "private, no-store"
     try:
+        if payload.budget_ms is not None:
+            return await renew_member_cookies(
+                family,
+                runtime_state,
+                member,
+                payload.cookies,
+                budget_seconds=min(
+                    payload.budget_ms / 1000.0, RENEW_TOTAL_BUDGET_SECONDS
+                ),
+            )
         return await renew_member_cookies(
             family, runtime_state, member, payload.cookies
         )

@@ -15,6 +15,7 @@ IMAGES = {
     "docs/testers/tester-1.png": "a961d2d83c021fd0d1bee46ddd3cbbc8c757422533789eb327d6cfbdeb772932",
     "docs/testers/tester-2.png": "659e91508471a04781c3501e5f09331027560d35e8f3a8f3a7a9d94c3590ae82",
     "docs/testers/tester-3.png": "dff979db96e9f774ef80651822b71ef62633ea7fd4c7c54928c8183dc9646746",
+    "docs/testers/tester-4.png": "29a56591a7dd09ed33377640f93606d66127c599a2f33226b516a0231275ba4d",
 }
 TOP = {
     ".gitignore",

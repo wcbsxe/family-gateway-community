@@ -1,22 +1,202 @@
 """One request per backend generation, one attempt per transport dispatch."""
 
+import json
 import logging
 import os
 import re
 import sqlite3
 import time
 import uuid
+from collections.abc import Callable
 from contextvars import ContextVar
 
 from fastapi import HTTPException
 
+from aistudio_api.infrastructure.gateway.wire_spec import PartIndex, TopLevelIndex
+
 log = logging.getLogger(__name__)
+
+_MEDIA_EST_TOKENS = 258
+_MAX_EST_TOKENS = 2**62
+_REST_MEDIA_KEYS = ("inlineData", "inline_data", "fileData", "file_data")
+_REST_STRUCT_KEYS = (
+    "functionCall",
+    "function_call",
+    "functionResponse",
+    "function_response",
+    "executableCode",
+    "executable_code",
+    "codeExecutionResult",
+    "code_execution_result",
+)
+
+
+def _count_string_bytes(value: object) -> int:
+    total = 0
+    stack: list[object] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            total += len(item.encode("utf-8", errors="ignore"))
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, dict):
+            stack.extend(item.values())
+    return total
+
+
+def _estimate_wire_part(part: object) -> tuple[int, int]:
+    if not isinstance(part, list):
+        return 0, 0
+    text_bytes = 0
+    media_tokens = 0
+    length = len(part)
+    if length > PartIndex.TEXT and isinstance(part[PartIndex.TEXT], str):
+        text_bytes += len(part[PartIndex.TEXT].encode("utf-8", errors="ignore"))
+    for idx in (PartIndex.INLINE_DATA, PartIndex.FILE_DATA, PartIndex.EXTERNAL_MEDIA):
+        if length > idx and isinstance(part[idx], (list, str)) and part[idx]:
+            media_tokens += _MEDIA_EST_TOKENS
+    for idx in (
+        PartIndex.FUNCTION_CALL,
+        PartIndex.FUNCTION_RESPONSE,
+        PartIndex.EXECUTABLE_CODE,
+        PartIndex.CODE_RESULT,
+        PartIndex.FUNCTION_CALL_ALT,
+        PartIndex.FUNCTION_RESPONSE_ALT,
+    ):
+        if length > idx and isinstance(part[idx], list):
+            text_bytes += _count_string_bytes(part[idx])
+    return text_bytes, media_tokens
+
+
+def _estimate_wire_contents(raw_contents: object) -> tuple[int, int]:
+    if not isinstance(raw_contents, list):
+        return 0, 0
+    text_bytes = 0
+    media_tokens = 0
+    for content in raw_contents:
+        if not isinstance(content, list) or not content:
+            continue
+        raw_parts = content[0]
+        if not isinstance(raw_parts, list):
+            continue
+        for part in raw_parts:
+            tb, mt = _estimate_wire_part(part)
+            text_bytes += tb
+            media_tokens += mt
+    return text_bytes, media_tokens
+
+
+def _estimate_wire_system_instruction(raw_instruction: object) -> tuple[int, int]:
+    if not isinstance(raw_instruction, list) or not raw_instruction:
+        return 0, 0
+    if len(raw_instruction) >= 2 and isinstance(raw_instruction[1], str):
+        return _estimate_wire_contents([raw_instruction])
+    text_bytes = 0
+    media_tokens = 0
+    for part in raw_instruction:
+        tb, mt = _estimate_wire_part(part)
+        text_bytes += tb
+        media_tokens += mt
+    return text_bytes, media_tokens
+
+
+def _estimate_rest_parts(raw_contents: object) -> tuple[int, int]:
+    if isinstance(raw_contents, dict):
+        items: list[object] = [raw_contents]
+    elif isinstance(raw_contents, list):
+        items = raw_contents
+    else:
+        return 0, 0
+    text_bytes = 0
+    media_tokens = 0
+    for content in items:
+        if not isinstance(content, dict):
+            continue
+        parts = content.get("parts")
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            text = part.get("text")
+            if isinstance(text, str):
+                text_bytes += len(text.encode("utf-8", errors="ignore"))
+            for key in _REST_MEDIA_KEYS:
+                if part.get(key):
+                    media_tokens += _MEDIA_EST_TOKENS
+            for key in _REST_STRUCT_KEYS:
+                val = part.get(key)
+                if val is not None:
+                    text_bytes += _count_string_bytes(val)
+    return text_bytes, media_tokens
+
+
+def estimate_wire_input_tokens(body: str | None) -> int | None:
+    """Zero-dep wire-structure estimate of input tokens. Stores only an integer, never content."""
+    if not isinstance(body, str) or not body.strip():
+        return None
+    try:
+        parsed = json.loads(body)
+    except (TypeError, ValueError):
+        raw_bytes = len(body.encode("utf-8", errors="ignore"))
+        return min(_MAX_EST_TOKENS, max(1, (raw_bytes + 3) // 4)) if raw_bytes else None
+
+    if parsed == [] or parsed == {}:
+        return None
+
+    text_bytes = 0
+    media_tokens = 0
+    if (
+        isinstance(parsed, list)
+        and len(parsed) > TopLevelIndex.CONTENTS
+        and isinstance(parsed[TopLevelIndex.CONTENTS], list)
+    ):
+        tb, mt = _estimate_wire_contents(parsed[TopLevelIndex.CONTENTS])
+        text_bytes += tb
+        media_tokens += mt
+        if len(parsed) > TopLevelIndex.SYSTEM_INSTRUCTION:
+            tb, mt = _estimate_wire_system_instruction(
+                parsed[TopLevelIndex.SYSTEM_INSTRUCTION]
+            )
+            text_bytes += tb
+            media_tokens += mt
+        if len(parsed) > TopLevelIndex.TOOLS and parsed[TopLevelIndex.TOOLS]:
+            text_bytes += _count_string_bytes(parsed[TopLevelIndex.TOOLS])
+    elif isinstance(parsed, dict) and any(
+        k in parsed for k in ("contents", "systemInstruction", "system_instruction", "tools")
+    ):
+        for key in ("contents", "systemInstruction", "system_instruction"):
+            if key in parsed:
+                tb, mt = _estimate_rest_parts(parsed[key])
+                text_bytes += tb
+                media_tokens += mt
+        if parsed.get("tools"):
+            text_bytes += _count_string_bytes(parsed["tools"])
+    else:
+        raw_bytes = len(body.encode("utf-8", errors="ignore"))
+        return min(_MAX_EST_TOKENS, max(1, (raw_bytes + 3) // 4)) if raw_bytes else None
+
+    if text_bytes == 0 and media_tokens == 0:
+        return None
+    return min(_MAX_EST_TOKENS, max(1, (text_bytes + 3) // 4 + media_tokens))
+
+
+class UsageLedgerError(HTTPException):
+    """Raised when the family usage ledger cannot persist a required record."""
 
 
 class Usage:
-    def __init__(self, db: sqlite3.Connection, binding: int):
+    def __init__(
+        self,
+        db: sqlite3.Connection,
+        binding: int,
+        *,
+        before_dispatch: Callable[[], None] | None = None,
+    ):
         self.db = db
         self.binding = binding
+        self._before_dispatch = before_dispatch
         self.id = uuid.uuid4().hex
         self.seq = 0
         self.retry = -1
@@ -27,6 +207,8 @@ class Usage:
         self.delivery = "unconfirmed"
         self.counts: dict[str, object] = {}
         self.attempt_started_ns: int | None = None
+        self.delivery_written = False
+        self.est_input_tokens: int | None = None
 
     def write(self, sql: str, *args: object) -> bool:
         try:
@@ -44,7 +226,7 @@ class Usage:
     def reserve(self, sql: str, *args: object) -> None:
         # Do not send new billable work without a committed ledger entry.
         if not self.write(sql, *args):
-            raise HTTPException(503, "用量记录暂不可用，请稍后重试")
+            raise UsageLedgerError(503, "用量记录暂不可用，请稍后重试")
 
     def start(self, model: str, stream: bool, complete: bool) -> None:
         if self.started:
@@ -65,12 +247,14 @@ class Usage:
 
         self.started = True
 
-    def dispatch(self) -> None:
+    def dispatch(self, est_input_tokens: int | None = None) -> None:
         if not self.started or not self.round:
             return
+        if self._before_dispatch is not None:
+            self._before_dispatch()
         self.finish("unknown")
         if self.pending:
-            raise HTTPException(503, "上次派发尚未完成记账")
+            raise UsageLedgerError(503, "上次派发尚未完成记账")
         retry = self.retry + int(self.round == 1)
         started_ns = time.time_ns()
         self.reserve(
@@ -91,6 +275,11 @@ class Usage:
         self.output_kind = "unobserved"
         self.outcome = "unknown"
         self._final_state: str | None = None
+        self.est_input_tokens = (
+            est_input_tokens
+            if type(est_input_tokens) is int and 0 < est_input_tokens <= _MAX_EST_TOKENS
+            else None
+        )
 
     def observe(self, code, text, thought, tools, media) -> None:
         if not self.pending:
@@ -157,6 +346,8 @@ class Usage:
             if isinstance(details, dict)
             else None
         )
+        if thought is None:
+            thought = count(self.counts.get("thinking_tokens"))
         if state == "reported" and (p is None or o is None):
             state = "unknown"
         # Retry at close without downgrading an already reported result.
@@ -183,6 +374,18 @@ class Usage:
             self.output_kind,
             self.outcome,
         )
+        if (
+            self._final_state == "unknown"
+            and p is None
+            and o is None
+            and self.est_input_tokens
+        ):
+            self.write(
+                "INSERT OR IGNORE INTO attempt_estimates VALUES(?,?,?)",
+                self.id,
+                self.seq,
+                self.est_input_tokens,
+            )
 
     def close(self) -> None:
         if not self.started:
@@ -192,7 +395,7 @@ class Usage:
             # Leave open/pending for crash recovery instead of claiming success.
             return
         if self.route:
-            self.write(
+            self.delivery_written = self.write(
                 "INSERT OR IGNORE INTO delivery_events VALUES(?,?,?,?,?,?,?,?)",
                 self.id,
                 *self.route,
@@ -210,7 +413,8 @@ class Usage:
 current_usage: ContextVar[Usage | None] = ContextVar("family_usage", default=None)
 
 
-def dispatch(url: str) -> None:
+def dispatch(url: str, body: str | None = None) -> None:
     usage = current_usage.get()
     if usage and url.endswith("/GenerateContent"):
-        usage.dispatch()
+        est = estimate_wire_input_tokens(body)
+        usage.dispatch(est_input_tokens=est)

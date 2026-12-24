@@ -68,6 +68,13 @@ def quota_status(
             remaining = {
                 "requests": max(0, ref.requests - counts["attempts"]),
                 "tokens": max(0, ref.tokens - counts["total_tokens"] - counts["partial_tokens"]),
+                "conservative_tokens": max(
+                    0,
+                    ref.tokens
+                    - counts["total_tokens"]
+                    - counts["partial_tokens"]
+                    - counts["estimated_unknown_tokens"],
+                ),
             }
         results[pool] = {
             "personal": {
@@ -77,6 +84,8 @@ def quota_status(
                     "reported",
                     "partial",
                     "partial_tokens",
+                    "estimated_unknown",
+                    "estimated_unknown_tokens",
                     "pending",
                     "unknown",
                     "input_tokens",
@@ -86,6 +95,10 @@ def quota_status(
             },
             "reference": asdict(ref) if ref else None,
             "estimated_remaining": remaining,
+            "unreceipted": counts["unknown"] - counts["partial"],
+            "pending": counts["pending"],
+            "estimated_unknown": counts["estimated_unknown"],
+            "estimated_unknown_tokens": counts["estimated_unknown_tokens"],
             "incomplete": bool(counts["unknown"] or counts["pending"]),
             "daily_cooldown": daily,
         }

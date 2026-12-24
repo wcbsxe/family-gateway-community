@@ -1,6 +1,7 @@
 'use strict';
 const el=id=>document.getElementById(id);
 const fmt=n=>n.toLocaleString('zh-CN');
+const fmtApprox=n=>n>=10000?(n/10000).toFixed(1).replace(/\.0$/,'')+' 万':fmt(n);
 const date=n=>new Date(n).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
 const titles={'gemini-4-neon':'4 Neon','gemini-4-hydrogen':'4 Hydrogen','gemini-3.8-flash':'3.8 Flash','gemini-helium':'Helium','gemini-4-carbon':'4 Carbon'};
 function add(parent,tag,text='',cls=''){
@@ -11,7 +12,28 @@ function add(parent,tag,text='',cls=''){
   return child;
 }
 function breakdown(m) {
-  return '可见合计 '+fmt(m.total_tokens+m.partial_tokens)+' Token · 完整 '+m.reported+' 次 · 部分 '+m.partial+' 次（'+fmt(m.partial_tokens)+' Token） · 无用量 '+(m.unknown-m.partial)+' 次 · 待确认 '+m.pending+' 次';
+  const noReceipt=m.unknown-m.partial;
+  let noReceiptText='无用量 '+noReceipt+' 次';
+  if(m.estimated_unknown>0&&m.estimated_unknown_tokens>0){
+    const unestimated=Math.max(0,noReceipt-m.estimated_unknown);
+    noReceiptText=noReceipt+' 次没有用量回执（其中 '+m.estimated_unknown+' 次按输入估算约 '+fmtApprox(m.estimated_unknown_tokens)+' Token'+(unestimated>0?'，另 '+unestimated+' 次未纳入估算':'')+'）';
+  }
+  return '可见合计 '+fmt(m.total_tokens+m.partial_tokens)+' Token · 完整 '+m.reported+' 次 · 部分 '+m.partial+' 次（'+fmt(m.partial_tokens)+' Token） · '+noReceiptText+' · 待确认 '+m.pending+' 次';
+}
+function estimateNotice(p,showConservative,shared){
+  if(!(p.estimated_unknown>0&&p.estimated_unknown_tokens>0))return '';
+  const scope=shared?'当前共享账号':'当前账号';
+  const totalNoReceipt=Math.max(p.unreceipted||0,p.estimated_unknown);
+  const unestimated=Math.max(0,totalNoReceipt-p.estimated_unknown);
+  const pending=p.pending>0?p.pending:0;
+  let text=scope+'有 '+totalNoReceipt+' 次没有用量回执，其中 '+p.estimated_unknown+' 次按输入估算约 '+fmtApprox(p.estimated_unknown_tokens)+' Token';
+  if(unestimated>0)text+='，另 '+unestimated+' 次未纳入估算';
+  if(pending>0)text+='，另有 '+pending+' 次待确认';
+  if(showConservative&&p.estimated_remaining&&Number.isFinite(p.estimated_remaining.conservative_tokens)){
+    text+='；扣除估算后保守剩余约 '+fmtApprox(p.estimated_remaining.conservative_tokens)+' Token';
+  }
+  if(unestimated>0||pending>0)text+='（仍含未估算或待确认消耗，实际剩余可能偏低）';
+  return text+'。';
 }
 function meter(card,title,left,max){
   const row=add(card,'div','','row metric');
@@ -98,7 +120,9 @@ function render(data,user){
     add(card,'p','我已派发 '+fmt(me.attempts)+' 次 · 已确认 '+fmt(me.total_tokens)+' Token','detail');
     add(card,'small','输入 '+fmt(me.input_tokens)+' · 输出 '+fmt(me.output_tokens));
     add(card,'p',breakdown(me),'detail');
-    if(p.incomplete)add(card,'p','账号有未确认消耗，剩余估算可能偏高。','warn');
+    const estNote=estimateNotice(p,!cd&&!!p.reference,data.shared);
+    if(estNote)add(card,'p',estNote,'warn');
+    else if(p.incomplete)add(card,'p',(data.shared?'当前共享账号':'当前账号')+'有未确认消耗，剩余估算可能偏高。','warn');
   }
   el('identity').textContent=(user.display_name||user.username||'成员')+' · #'+user.id+' · '+date(Date.now())+' 更新';
   el('tokens').textContent=fmt(tokens);
@@ -214,7 +238,7 @@ function renderAdmin(data){
       const renew=add(details,'details','','renew adminrenew');
       renew.open=acc?.health?.state==='expired'||acc?.health?.state==='missing';
       add(renew,'summary','快速续期原号 Cookies（免密钥 · 仅限当前绑定原号）');
-      add(renew,'p','保存成功后会自动发送一次 3.5 Flash Lite 短请求验证登录状态，可能消耗该账号的额度。');
+      add(renew,'p','点击“验证并续期”保存后会使用 3.5 Flash Lite 发送 1 次最小实测请求（含已暂停槽位，消耗极少量该模型额度）；若该模型冷却中或剩余时间不足将跳过测试并保持待验证。');
       const area=add(renew,'textarea');
       area.rows=3;area.autocomplete='off';area.spellcheck=false;
       area.placeholder='粘贴该成员原绑定 Google 号的 Cookies，或点下方选择 .json 文件';
@@ -247,7 +271,9 @@ function renderAdmin(data){
       add(tile,'small',breakdown(p.personal));
       const left=p.estimated_remaining;
       add(tile,'p',p.daily_cooldown?'日冷却至 '+date(p.daily_cooldown.until_ms):left?'账号预估剩 '+left.requests+' 次 / '+fmt(left.tokens)+' Token':'暂无参考值');
-      if(p.incomplete)add(tile,'small','含未确认用量，剩余估算可能偏高');
+      const estNote=estimateNotice(p,!p.daily_cooldown&&!!left,l.shared);
+      if(estNote)add(tile,'small',estNote,'warn');
+      else if(p.incomplete)add(tile,'small','含未确认用量，剩余估算可能偏高');
     }
   }
   add(root,'footer','本周期只统计各成员当前账号下的已确认用量。'+(data.allow_shared?'共享账号的剩余量不要重复相加。':'每位成员独占一个上游账号。'));

@@ -216,3 +216,352 @@ async def test_cookie_rotation_loop_targets_family_client_session(tmp_path, monk
             sleep_fn=stop_after_one_pass,
         )
     assert seen_sessions == [("acc_a", fam_session_a), ("acc_b", None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "probe_result",
+    [
+        (True, "probe_error:simulated"),
+        (True, "http_503"),
+        (True, "redirect"),
+    ],
+)
+async def test_family_401_uncertain_probe_never_claims_normal_or_isolates(
+    tmp_path, monkeypatch, probe_result
+):
+    route, expired_calls, probe_mock, fake_svc = _setup_env(
+        tmp_path,
+        monkeypatch,
+        probe_result=probe_result,
+        rotate_result={
+            "ok": True,
+            "cookies": {"__Secure-1PSIDTS": "ts2"},
+            "updated": ["__Secure-1PSIDTS"],
+        },
+    )
+    token = family_route.set(route)
+    try:
+        with pytest.raises(HTTPException) as exc_info:
+            await retry_executor.handle_attempt_exception(
+                exc=SessionExpiredError("HTTP 401: missing credential"),
+                attempt=0,
+                model_path="gemini-4-carbon",
+                normalized_model="gemini-4-carbon",
+                request_ctx=None,
+                has_yielded_data=False,
+                endpoint="streamGenerateContent",
+                stream=True,
+                duration_ms=5000.0,
+            )
+    finally:
+        family_route.reset(token)
+
+    probe_mock.assert_awaited_once()
+    fake_svc.rotate_account_cookies.assert_not_awaited()
+    assert expired_calls == []
+    assert exc_info.value.status_code == 503
+    msg = exc_info.value.detail["message"]
+    assert "登录态正常" not in msg
+    assert "复核未完成" in msg
+
+
+@pytest.mark.asyncio
+async def test_family_401_probe_exception_returns_uncertain_503_without_isolation(
+    tmp_path, monkeypatch
+):
+    route, expired_calls, probe_mock, fake_svc = _setup_env(
+        tmp_path,
+        monkeypatch,
+        probe_result=(True, "ok"),
+    )
+    probe_mock.side_effect = TimeoutError("probe timeout")
+    token = family_route.set(route)
+    try:
+        with pytest.raises(HTTPException) as exc_info:
+            await retry_executor.handle_attempt_exception(
+                exc=SessionExpiredError("HTTP 401: missing credential"),
+                attempt=0,
+                model_path="gemini-4-carbon",
+                normalized_model="gemini-4-carbon",
+                request_ctx=None,
+                has_yielded_data=False,
+                endpoint="streamGenerateContent",
+                stream=True,
+                duration_ms=5000.0,
+            )
+    finally:
+        family_route.reset(token)
+
+    probe_mock.assert_awaited_once()
+    fake_svc.rotate_account_cookies.assert_not_awaited()
+    assert expired_calls == []
+    assert exc_info.value.status_code == 503
+    msg = exc_info.value.detail["message"]
+    assert "登录态正常" not in msg
+    assert "复核未完成" in msg
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["signed_out", "no_cookies"])
+async def test_family_401_definitive_dead_probe_isolates(
+    tmp_path, monkeypatch, reason
+):
+    route, expired_calls, probe_mock, _ = _setup_env(
+        tmp_path,
+        monkeypatch,
+        probe_result=(False, reason),
+    )
+    token = family_route.set(route)
+    try:
+        with pytest.raises(HTTPException) as exc_info:
+            await retry_executor.handle_attempt_exception(
+                exc=SessionExpiredError("HTTP 401: missing credential"),
+                attempt=0,
+                model_path="gemini-4-carbon",
+                normalized_model="gemini-4-carbon",
+                request_ctx=None,
+                has_yielded_data=False,
+                endpoint="streamGenerateContent",
+                stream=True,
+                duration_ms=5000.0,
+            )
+    finally:
+        family_route.reset(token)
+
+    probe_mock.assert_awaited_once()
+    assert expired_calls == [("acc-test-1", "gemini-4-carbon")]
+    assert exc_info.value.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_yielded_data", [False, True])
+async def test_family_401_generation_changed_mid_probe_respects_yielded_data(
+    tmp_path, monkeypatch, has_yielded_data
+):
+    from aistudio_api.infrastructure.gateway.session import SessionContext
+
+    route, expired_calls, probe_mock, fake_svc = _setup_env(
+        tmp_path,
+        monkeypatch,
+        probe_result=(True, "ok"),
+    )
+    auth_file = tmp_path / "acc-test-1" / "auth.json"
+    auth_file.parent.mkdir(exist_ok=True)
+    auth_file.write_text("{}", encoding="utf-8")
+    fake_svc.get_account_auth_path = lambda _aid: auth_file
+    current_flag = {"current": True}
+    fake_svc.is_cookie_generation_current = lambda _aid, _cid: current_flag["current"]
+
+    async def flip_during_probe(_cdict):
+        current_flag["current"] = False
+        return (False, "signed_out")
+
+    probe_mock.side_effect = flip_during_probe
+    ctx = SessionContext(
+        auth_file=str(auth_file),
+        auth_user="0",
+        cookie_id="ck-old",
+    )
+    token = family_route.set(route)
+    try:
+        if has_yielded_data:
+            with pytest.raises(HTTPException) as exc_info:
+                await retry_executor.handle_attempt_exception(
+                    exc=SessionExpiredError("HTTP 401: stale"),
+                    attempt=0,
+                    model_path="gemini-4-carbon",
+                    normalized_model="gemini-4-carbon",
+                    request_ctx=ctx,
+                    has_yielded_data=True,
+                    endpoint="streamGenerateContent",
+                    stream=True,
+                    duration_ms=5000.0,
+                )
+            assert exc_info.value.status_code == 503
+        else:
+            res = await retry_executor.handle_attempt_exception(
+                exc=SessionExpiredError("HTTP 401: stale"),
+                attempt=0,
+                model_path="gemini-4-carbon",
+                normalized_model="gemini-4-carbon",
+                request_ctx=ctx,
+                has_yielded_data=False,
+                endpoint="streamGenerateContent",
+                stream=True,
+                duration_ms=5000.0,
+            )
+            assert res is True
+    finally:
+        family_route.reset(token)
+
+    assert expired_calls == []
+
+
+@pytest.mark.asyncio
+async def test_family_post_content_auth_errors_never_replay(tmp_path, monkeypatch):
+    from aistudio_api.domain.errors import StaleSessionError
+    from aistudio_api.infrastructure.gateway.session import SessionContext
+
+    route, expired_calls, _probe_mock, fake_svc = _setup_env(
+        tmp_path,
+        monkeypatch,
+        probe_result=(True, "ok"),
+        rotate_result={
+            "ok": True,
+            "cookies": {"__Secure-1PSIDTS": "ts2"},
+            "updated": ["__Secure-1PSIDTS"],
+        },
+    )
+    auth_file = tmp_path / "acc-test-1" / "auth.json"
+    auth_file.parent.mkdir(exist_ok=True)
+    auth_file.write_text("{}", encoding="utf-8")
+    fake_svc.get_account_auth_path = lambda _aid: auth_file
+    ctx = SessionContext(auth_file=str(auth_file), auth_user="0", cookie_id="ck-1")
+
+    token = family_route.set(route)
+    try:
+        # Even after rotation succeeds, has_yielded_data=True must NOT replay
+        with pytest.raises(HTTPException) as exc1:
+            await retry_executor.handle_attempt_exception(
+                exc=SessionExpiredError("HTTP 401 after content"),
+                attempt=0,
+                model_path="gemini-4-carbon",
+                normalized_model="gemini-4-carbon",
+                request_ctx=ctx,
+                has_yielded_data=True,
+                endpoint="streamGenerateContent",
+                stream=True,
+                duration_ms=5000.0,
+            )
+        assert exc1.value.status_code == 503
+        assert expired_calls == []
+
+        # StaleSessionError after content must NOT replay
+        with pytest.raises(HTTPException) as exc2:
+            await retry_executor.handle_attempt_exception(
+                exc=StaleSessionError("stale"),
+                attempt=0,
+                model_path="gemini-4-carbon",
+                normalized_model="gemini-4-carbon",
+                request_ctx=ctx,
+                has_yielded_data=True,
+                endpoint="streamGenerateContent",
+                stream=True,
+                duration_ms=5000.0,
+            )
+        assert exc2.value.status_code == 503
+    finally:
+        family_route.reset(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["corrupt_json", "os_error", "missing_path"])
+async def test_p1_3_local_cookie_read_failure_never_isolates(tmp_path, monkeypatch, case):
+    from aistudio_api.infrastructure.account import cookie_parser as real_cp
+    from aistudio_api.infrastructure.gateway.session import SessionContext
+
+    real_loader = real_cp.load_cookies_from_auth_file
+    route, expired_calls, probe_mock, fake_svc = _setup_env(
+        tmp_path,
+        monkeypatch,
+        probe_result=(False, "signed_out"),
+    )
+    monkeypatch.setattr(
+        retry_executor.cookie_parser, "load_cookies_from_auth_file", real_loader
+    )
+    acc_dir = tmp_path / "acc-test-1"
+    acc_dir.mkdir(exist_ok=True)
+    auth_file = acc_dir / "auth.json"
+    if case == "corrupt_json":
+        auth_file.write_text("{not-valid-json", encoding="utf-8")
+        fake_svc.get_account_auth_path = lambda _aid: auth_file
+    elif case == "os_error":
+        auth_file.write_text('{"cookies":[{"name":"SID","value":"mock"}]}', encoding="utf-8")
+        fake_svc.get_account_auth_path = lambda _aid: auth_file
+
+        def raise_os(_path):
+            raise OSError("disk read error")
+
+        monkeypatch.setattr(
+            retry_executor.cookie_parser, "load_cookies_from_auth_file", raise_os
+        )
+    else:
+        fake_svc.get_account_auth_path = lambda _aid: None
+
+    ctx = SessionContext(
+        auth_file=str(auth_file),
+        auth_user="0",
+        cookie_id="ck-1",
+    )
+    token = family_route.set(route)
+    try:
+        with pytest.raises(HTTPException) as exc_info:
+            await retry_executor.handle_attempt_exception(
+                exc=SessionExpiredError("HTTP 401 after content"),
+                attempt=0,
+                model_path="gemini-4-carbon",
+                normalized_model="gemini-4-carbon",
+                request_ctx=ctx,
+                has_yielded_data=True,
+                endpoint="streamGenerateContent",
+                stream=True,
+                duration_ms=5000.0,
+            )
+    finally:
+        family_route.reset(token)
+
+    probe_mock.assert_not_awaited()
+    assert expired_calls == []
+    assert exc_info.value.status_code == 503
+    msg = exc_info.value.detail["message"]
+    assert "未标记账号失效" in msg
+    if case == "missing_path":
+        assert "缺失" in msg
+    else:
+        assert "读取" in msg
+
+
+@pytest.mark.asyncio
+async def test_p1_3_real_loader_valid_file_signed_out_isolates(tmp_path, monkeypatch):
+    from aistudio_api.infrastructure.account import cookie_parser as real_cp
+    from aistudio_api.infrastructure.gateway.session import SessionContext
+
+    real_loader = real_cp.load_cookies_from_auth_file
+    route, expired_calls, probe_mock, fake_svc = _setup_env(
+        tmp_path,
+        monkeypatch,
+        probe_result=(False, "signed_out"),
+    )
+    monkeypatch.setattr(
+        retry_executor.cookie_parser, "load_cookies_from_auth_file", real_loader
+    )
+    acc_dir = tmp_path / "acc-test-1"
+    acc_dir.mkdir(exist_ok=True)
+    auth_file = acc_dir / "auth.json"
+    auth_file.write_text(
+        '{"cookies":[{"name":"SID","value":"mock1"}]}', encoding="utf-8"
+    )
+    fake_svc.get_account_auth_path = lambda _aid: auth_file
+    ctx = SessionContext(auth_file=str(auth_file), auth_user="0", cookie_id="ck-1")
+
+    token = family_route.set(route)
+    try:
+        with pytest.raises(HTTPException) as exc_info:
+            await retry_executor.handle_attempt_exception(
+                exc=SessionExpiredError("HTTP 401 confirmed dead"),
+                attempt=0,
+                model_path="gemini-4-carbon",
+                normalized_model="gemini-4-carbon",
+                request_ctx=ctx,
+                has_yielded_data=True,
+                endpoint="streamGenerateContent",
+                stream=True,
+                duration_ms=5000.0,
+            )
+    finally:
+        family_route.reset(token)
+
+    probe_mock.assert_awaited_once()
+    assert expired_calls == [("acc-test-1", "gemini-4-carbon")]
+    assert exc_info.value.status_code == 401

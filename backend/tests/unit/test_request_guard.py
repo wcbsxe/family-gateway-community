@@ -1,7 +1,6 @@
 """家庭组请求总时限、停滞与取消清理。"""
 
 import asyncio
-from contextlib import aclosing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -40,6 +39,7 @@ def test_profile(complete, level):
 @pytest.mark.asyncio
 async def test_counts_and_keepalive():
     guard = RequestGuard(Limits(10, 3, 20), stream=True)
+    guard.clock = lambda: guard.start
     guard.observe([("_keepalive", None), ("response_id", "id")], {"prompt_tokens": 8})
     assert not guard.seen
     counts = {"completion_tokens_details": {"reasoning_tokens": 7}}
@@ -48,7 +48,8 @@ async def test_counts_and_keepalive():
     assert guard.seen
     guard.observe([], counts)
     assert guard.next_event == first
-    await asyncio.sleep(0.01)
+    # Windows 上的短等待可能仍落在同一个时钟刻度。
+    guard.clock = lambda: guard.start + 0.125
     guard.observe([("tool_calls", [1])], None)
     assert guard.next_event > first
 
@@ -140,17 +141,13 @@ async def test_stream_cleanup(monkeypatch, complete):
         mode="buffer" if complete else "native",
         guard=guard,
     )
-    if complete:
-        sent = []
+    sent = []
 
-        async def send(message):
-            sent.append(message)
+    async def send(message):
+        sent.append(message)
 
-        await response.stream_response(send)
-        assert sent[0]["status"] == 504
-    else:
-        async with aclosing(response.body_iterator) as stream:
-            assert "keepalive" in await anext(stream)
+    await response.stream_response(send)
+    assert sent[0]["status"] == 504
     assert started.is_set() and closed.is_set()
 
 

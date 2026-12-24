@@ -204,19 +204,26 @@ if RELAY_CHECK:
     for unit in ("haproxy", "sing-box", "nftables", "vnstat"):
         if cmd_out("systemctl", "show", unit, "-p", "LoadState", "--value") == "loaded":
             services[unit] = cmd_out("systemctl", "is-active", unit) or "unknown"
-    relay_probe["bw_month_gb"] = None
-    raw = cmd_out("vnstat", "--json", "m", "1")
+    relay_probe["bw_month_bytes"] = None
+    raw = cmd_out("vnstat", "--json", "m")
     try:
         interfaces = json.loads(raw).get("interfaces", [])
         iface = INTERFACE_NAME
         if iface:
             interfaces = [i for i in interfaces if i.get("name") == iface]
         if len(interfaces) == 1:
-            month = interfaces[0]["traffic"]["month"][-1]
-            date = month["date"]
             now = time.localtime()
-            if (date["year"], date["month"]) == (now.tm_year, now.tm_mon):
-                relay_probe["bw_month_gb"] = (int(month["rx"]) + int(month["tx"])) / (1024**3)
+            relay_probe["bw_interface"] = interfaces[0]["name"]
+            for month in interfaces[0]["traffic"]["month"]:
+                if not isinstance(month, dict) or not isinstance(month.get("date"), dict):
+                    continue
+                date = month["date"]
+                if (date.get("year"), date.get("month")) != (now.tm_year, now.tm_mon):
+                    continue
+                rx, tx = month.get("rx"), month.get("tx")
+                if type(rx) is int and type(tx) is int and min(rx, tx) >= 0:
+                    relay_probe["bw_month_bytes"] = rx + tx
+                break
     except (KeyError, ValueError, TypeError, IndexError, AttributeError):
         pass
 load1 = open("/proc/loadavg", encoding="utf-8").read().split()[0]
@@ -312,6 +319,19 @@ def _probe_url(name: str, url: str, expected: int, severity: str) -> dict[str, A
     }
 
 
+_BW_UNITS = {"gb": ("GB", 1000**3), "gib": ("GiB", 1024**3)}
+
+
+def _traffic_usage(host, unit, limit):
+    label, divisor = _BW_UNITS[unit]
+    raw = host["bw_month_bytes"]
+    host["bw_month"] = raw / divisor if raw is not None else None
+    host["bw_unit"] = label
+    host["bw_limit"] = limit
+    # Preserve the GiB field used by existing community JSON consumers.
+    host["bw_month_gb"] = raw / 1024**3 if raw is not None else None
+
+
 def collect_report(
     *,
     gateway=None,
@@ -321,7 +341,13 @@ def collect_report(
     wg=None,
     relay=None,
     interface=None,
+    bw_unit="gib",
+    bw_limit=None,
 ):
+    if bw_unit not in _BW_UNITS or (
+        bw_limit is not None and (not math.isfinite(bw_limit) or bw_limit <= 0)
+    ):
+        raise ValueError("Invalid traffic unit or monthly limit")
     aliases = (
         ([gateway] if gateway else []) + list(extra_hosts) + ([relay] if relay else [])
     )
@@ -368,7 +394,10 @@ def collect_report(
         public: list[dict[str, Any]] = []
         for key, fut in tasks.items():
             if key.startswith("host:"):
-                hosts[key[5:]] = fut.result()
+                host = fut.result()
+                if key[5:] == relay and "bw_month_bytes" in host:
+                    _traffic_usage(host, bw_unit, bw_limit)
+                hosts[key[5:]] = host
             else:
                 public.append(fut.result())
 
@@ -386,8 +415,12 @@ def evaluate_alerts(
     mem_warn_mb: int = 150,
     wg_stale_sec: int = 180,
     bw_warn_gb: float = 400.0,
+    bw_unit: str = "gib",
+    bw_warn: float | None = None,
 ) -> list[dict[str, str]]:
     alerts: list[dict[str, str]] = []
+    label, divisor = _BW_UNITS[bw_unit]
+    threshold = bw_warn if bw_warn is not None else bw_warn_gb * 1024**3 / divisor
 
     def add(severity: str, key: str, message: str) -> None:
         alerts.append({"severity": severity, "key": key, "message": message})
@@ -407,19 +440,22 @@ def evaluate_alerts(
                     f"svc:{alias}:{svc}",
                     f"{alias} 服务 {svc} 状态异常：{state}",
                 )
-        if "bw_month_gb" in host:
-            used = host["bw_month_gb"]
+        if "bw_month_bytes" in host or "bw_month_gb" in host:
+            raw = host.get("bw_month_bytes")
+            if "bw_month_bytes" not in host and host["bw_month_gb"] is not None:
+                raw = host["bw_month_gb"] * 1024**3
+            used = raw / divisor if raw is not None else None
             if used is None:
                 add(
                     "warn",
                     f"traffic:{alias}",
                     f"{alias} 无法确定本月流量，请核对 vnStat 和网卡选择",
                 )
-            elif used >= bw_warn_gb:
+            elif used >= threshold:
                 add(
                     "warn",
                     f"bw:{alias}",
-                    f"{alias} 本月流量 {used:.2f} GiB，已达到 {bw_warn_gb:g} GiB 提醒值",
+                    f"{alias} 本月流量 {used:.2f} {label}，已达到 {threshold:g} {label} 提醒值",
                 )
         disk = host.get("disk_pct")
         if isinstance(disk, (int, float)) and disk >= disk_warn:
@@ -560,8 +596,12 @@ def format_text(report: dict[str, Any], alerts: list[dict[str, str]]) -> str:
                 f"{host['wg_age_sec']}s" if host["wg_age_sec"] is not None else "无记录"
             )
             wg_part = f" | WG握手 {wg_val}"
-        used = host.get("bw_month_gb")
-        bw_part = f" | 本月流量 {used:.2f} GiB" if used is not None else ""
+        used = host.get("bw_month", host.get("bw_month_gb"))
+        bw_part = ""
+        if used is not None:
+            limit = host.get("bw_limit")
+            suffix = f" / {limit:g}" if limit is not None else ""
+            bw_part = f" | 本月流量 {used:.2f}{suffix} {host.get('bw_unit', 'GiB')}"
         nft_part = f" | nft {host['nft_total_mb']}MB" if "nft_total_mb" in host else ""
         out.append(
             f"- {alias}: load={host['load1']:.2f} | 内存 {host['mem_avail_mb']}/{host['mem_total_mb']}MiB | 磁盘 {host['disk_pct']}% | 服务 {svcs_ok}/{svcs_tot}{wg_part}{nft_part}{bw_part}"
@@ -641,15 +681,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--relay-interface", help="vnStat interface (required if several are tracked)"
     )
+    parser.add_argument("--bw-unit", choices=("gb", "gib"), default="gib")
     parser.add_argument(
+        "--bw-limit", type=float, help="Display monthly limit in --bw-unit"
+    )
+    thresholds = parser.add_mutually_exclusive_group()
+    thresholds.add_argument(
+        "--bw-warn", type=float, help="Alert threshold in --bw-unit"
+    )
+    thresholds.add_argument(
         "--bw-warn-gb",
         type=float,
         default=400.0,
         help="Monthly traffic alert threshold in GiB",
     )
     args = parser.parse_args(argv)
-    if not math.isfinite(args.bw_warn_gb) or args.bw_warn_gb <= 0:
-        parser.error("Expected a positive finite monthly traffic threshold")
+    for value in (args.bw_warn_gb, args.bw_warn, args.bw_limit):
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            parser.error(
+                "Expected a positive finite monthly traffic threshold or limit"
+            )
 
     try:
         report = collect_report(
@@ -658,6 +709,8 @@ def main(argv: list[str] | None = None) -> int:
             extra_hosts=args.extra_host,
             relay=args.relay_host,
             interface=args.relay_interface,
+            bw_unit=args.bw_unit,
+            bw_limit=args.bw_limit,
             domain=args.domain,
             wg=args.wg_interface,
         )
@@ -669,6 +722,8 @@ def main(argv: list[str] | None = None) -> int:
         mem_warn_mb=args.mem_warn_mb,
         wg_stale_sec=args.wg_stale_sec,
         bw_warn_gb=args.bw_warn_gb,
+        bw_unit=args.bw_unit,
+        bw_warn=args.bw_warn,
     )
 
     event = "alert" if alerts else "ok"

@@ -204,3 +204,64 @@ def test_reconcile(ledger, tmp_path):
     for scope in ({}, {"member": 1, "account": "shared"}):
         with pytest.raises(ValueError):
             pools.usage(ledger.db, 0, END, **scope)
+
+
+def test_estimated_unknown_queue_filtering_and_legacy_db(ledger, tmp_path):
+    """Item 1 (口径一): queue-like zero-receipt attempts counted, fast errors / daily / partial excluded."""
+    pools = QuotaPools.load()
+    b = ledger
+    now_ns = 100_000_000_000  # 100s in ns
+
+    def add_attempt(outcome, wait_s, est, *, state="unknown", inp=None, out=None):
+        r = start(b, 1, FLASH)
+        r.round = 1
+        r.dispatch()
+        if inp is not None:
+            r.counts["prompt_tokens"] = inp
+        if out is not None:
+            r.counts["completion_tokens"] = out
+        r.outcome = outcome
+        r.finish(state)
+        r.close()
+        with b.db:
+            b.db.execute(
+                "UPDATE attempts SET started_ns=?, ended_ns=? WHERE request_id=? AND seq=?",
+                (now_ns, now_ns + int(wait_s * 1_000_000_000), r.id, r.seq),
+            )
+            if est is not None:
+                b.db.execute(
+                    "INSERT OR REPLACE INTO attempt_estimates VALUES(?,?,?)",
+                    (r.id, r.seq, est),
+                )
+
+    # Included (口径一)
+    add_attempt("overloaded", 2.0, 1000)       # 503 even <10s
+    add_attempt("timeout", 1.0, 2000)          # timeout
+    add_attempt("stream_interrupted", 1.0, 3000)
+    add_attempt("interrupted", 1.0, 4000)
+    add_attempt("error", 10.0, 5000)           # error >=10s
+    # Excluded
+    add_attempt("error", 9.0, 9999)            # fast error <10s (400 noise)
+    add_attempt("daily_request", 30.0, 9999)   # daily limit excluded even >=10s
+    add_attempt("daily_token", 30.0, 9999)
+    add_attempt("rate_limited", 30.0, 9999)
+    add_attempt("overloaded", 20.0, 9999, inp=50)  # partial receipt excluded
+    add_attempt("terminal", 20.0, 9999, state="reported", inp=50, out=5)
+
+    rows = pools.usage(b.db, 0, END, member=1)
+    counts = rows["shared", FLASH]
+    assert counts["estimated_unknown"] == 5
+    assert counts["estimated_unknown_tokens"] == 15000
+    summary = usage_summary(tmp_path / "family.db", 1, 0, END)["totals"]
+    assert summary["estimated_unknown"] == 5
+    assert summary["estimated_unknown_tokens"] == 15000
+
+    # Legacy DB without attempt_estimates table must return 0 cleanly
+    with b.db:
+        b.db.execute("DROP TABLE attempt_estimates")
+    legacy_counts = pools.usage(b.db, 0, END, member=1)["shared", FLASH]
+    assert legacy_counts["estimated_unknown"] == 0
+    assert legacy_counts["estimated_unknown_tokens"] == 0
+    legacy_summary = usage_summary(tmp_path / "family.db", 1, 0, END)["totals"]
+    assert legacy_summary["estimated_unknown"] == 0
+    assert legacy_summary["estimated_unknown_tokens"] == 0

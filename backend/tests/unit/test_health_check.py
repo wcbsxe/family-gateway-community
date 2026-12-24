@@ -193,3 +193,64 @@ def test_monthly_traffic_warning():
         assert [a["key"] for a in hc.evaluate_alerts(report)] == expected
     node["bw_month_gb"] = 410
     assert hc.evaluate_alerts(report, bw_warn_gb=450) == []
+
+
+def test_month_selection_and_units(monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    import pytest
+
+    hc = _load_module()
+    current = {"date": {"year": 2026, "month": 12}, "rx": 400 * 10**9, "tx": 20 * 10**9}
+    prior = {"date": {"year": 2026, "month": 11}, "rx": 5, "tx": 7}
+    interfaces = [
+        {"name": "wg0", "traffic": {"month": [prior]}},
+        {"name": "eth0", "traffic": {"month": [current, prior]}},
+    ]
+
+    def fake_host(alias, script):
+        # Exercise only the generated traffic block with synthetic command output.
+        start = script.index("relay_probe = {}")
+        stop = script.index("load1 =", start)
+        scope = {
+            "json": json,
+            "time": SimpleNamespace(
+                localtime=lambda: SimpleNamespace(tm_year=2026, tm_mon=12)
+            ),
+            "cmd_out": lambda cmd, *args: (
+                json.dumps({"interfaces": interfaces}) if cmd == "vnstat" else ""
+            ),
+        }
+        exec(script[start:stop], scope)
+        return {"ok": True, **scope["relay_probe"]}
+
+    monkeypatch.setattr(hc, "_run_ssh_json", fake_host)
+    for iface in (None, "wg0", "missing"):
+        report = hc.collect_report(relay="edge", interface=iface)
+        assert hc.evaluate_alerts(report)[0]["key"] == "traffic:edge"
+    report = hc.collect_report(
+        relay="edge", interface="eth0", bw_unit="gb", bw_limit=500
+    )
+    node = report["hosts"]["edge"]
+    assert node["bw_month"] == 420 and node["bw_unit"] == "GB"
+    assert node["bw_month_gb"] == 420 * 10**9 / 1024**3
+    assert hc.evaluate_alerts(report, bw_unit="gb", bw_warn=400)[0]["key"] == "bw:edge"
+    assert hc.evaluate_alerts(report, bw_unit="gib", bw_warn=400) == []
+    assert hc.evaluate_alerts(report, bw_unit="gb", bw_warn_gb=400) == []
+    current.update(rx=0, tx=0)
+    zero = hc.collect_report(relay="edge", interface="eth0")
+    assert zero["hosts"]["edge"]["bw_month"] == 0
+    assert hc.evaluate_alerts(zero) == []
+    current.update(rx=-1)
+    assert (
+        hc.collect_report(relay="edge", interface="eth0")["hosts"]["edge"]["bw_month"]
+        is None
+    )
+    for args in (
+        ["--bw-warn", "0"],
+        ["--bw-limit", "nan"],
+        ["--bw-warn", "5", "--bw-warn-gb", "9"],
+    ):
+        with pytest.raises(SystemExit):
+            hc.main(["--relay-host", "edge", *args])

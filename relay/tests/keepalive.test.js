@@ -235,3 +235,57 @@ test('空 SSE 流自动补发中文提示，正常正文/思考/工具调用不�
   }
 });
 
+test('流式中文错误帧不乱码，末帧无换行仍正确识别为原错误而非 504', {timeout:15000},async t=>{
+  const origin=http.createServer((req,res)=>{
+    req.resume();
+    const kind=req.headers['x-case'];
+    const sseHeaders={'Content-Type':'text/event-stream; charset=utf-8'};
+    if(kind==='fast'){
+      res.writeHead(401,{'Content-Type':'application/json'});
+      return res.end('{"error":{"message":"unauth"}}');
+    }
+    res.writeHead(200,sseHeaders);
+    if(kind==='unicode-error'){
+      res.write('data: {"error":{"code":503,"message":"上游繁忙，请稍后再试"}}\n');
+      return setTimeout(()=>res.end('data: {"trailing":true}\n\n'),50);
+    }
+    if(kind==='unicode-eof'){
+      return res.end('data: {"error":{"code":503,"message":"模型过载，请重试"}}');
+    }
+  });
+  const dest=await listen(origin);
+  t.after(()=>origin.close());
+  const probe=http.createServer(),port=await listen(probe);
+  await new Promise(resolve=>probe.close(resolve));
+  const child=spawn(process.execPath,[require.resolve('../router.js')],{
+    env:{...process.env,PORT:String(port),DEST:String(dest),FAMILY_PUBLIC_DOMAIN:'test.invalid'}
+  });
+  t.after(()=>child.kill());
+  const url='http://127.0.0.1:'+port+'/v1/chat/completions';
+  for(let i=0;i<50;i++){
+    try{await fetch(url,{method:'POST',headers:{'x-case':'fast'}});break}
+    catch{await new Promise(resolve=>setTimeout(resolve,50))}
+  }
+  const send=async kind=>{
+    const res=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','x-case':kind},
+      body:JSON.stringify({stream:true})});
+    assert.equal(res.status,200);
+    return res.text();
+  };
+  const uErr=await send('unicode-error');
+  assert.equal(uErr.includes('trailing'),false);
+  const uErrFrames=uErr.split('\n').filter(l=>l.startsWith('data: ')&&l!=='data: [DONE]').map(l=>JSON.parse(l.slice(6)));
+  assert.equal(uErrFrames.length,2);
+  assert.match(uErrFrames[1].choices[0].delta.content,/网关提示 503/);
+  assert.match(uErrFrames[1].choices[0].delta.content,/上游繁忙，请稍后再试/);
+  assert.ok(uErr.endsWith('data: [DONE]\n\n'));
+
+  const uEof=await send('unicode-eof');
+  assert.equal(uEof.includes('网关提示 504'),false,'trailing error without newline must not become 504: '+JSON.stringify(uEof));
+  const uEofFrames=uEof.split('\n').filter(l=>l.startsWith('data: ')&&l!=='data: [DONE]').map(l=>JSON.parse(l.slice(6)));
+  assert.equal(uEofFrames.length,2);
+  assert.match(uEofFrames[1].choices[0].delta.content,/网关提示 503/);
+  assert.match(uEofFrames[1].choices[0].delta.content,/模型过载，请重试/);
+  assert.ok(uEof.endsWith('data: [DONE]\n\n'));
+});
+
