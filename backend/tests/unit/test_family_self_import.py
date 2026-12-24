@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import httpx
@@ -76,7 +77,7 @@ class FakeService:
         self.saved_calls.append(kwargs)
         acc = self.accounts[kwargs["account_id"]]
         acc.tier = kwargs["tier"]
-        acc.last_used = "2026-12-23T06:00:00+00:00"
+        acc.last_used = datetime.now(UTC).isoformat()
         return acc
 
     async def activate_account(self, aid, session):
@@ -316,3 +317,101 @@ async def test_route_admin_slot_cookies_auth_and_bounds(env, monkeypatch, tmp_pa
         assert ok.status_code == 200
         assert "no-store" in ok.headers["cache-control"]
         assert ok.json()["ok"] is True
+
+
+@pytest.mark.asyncio
+async def test_verify_probe_outcomes(env):
+    from aistudio_api.domain.errors import AuthError, SessionExpiredError
+
+    family, rt, service, rotator = env
+    raw = json.dumps([{"name": "SID", "value": "mock1", "domain": ".google.com"}])
+
+    async def ok_email(_cookies, auth_user="0"):
+        return "member1@example.org"
+
+    async def ok_tier(_cookies, auth_user="0", default=None):
+        return "Ultra"
+
+    async def probe_dead(_cookies):
+        return False, "signed_out"
+
+    async def probe_alive(_cookies):
+        return True, "ok"
+
+    def record_exp(aid, model=None):
+        rotator.stats[aid].session_expired = True
+
+    rotator.record_session_expired = record_exp
+
+    # 1. Success -> valid_output ledger entry, health becomes ok
+    async def probe_ok(_fam, _info, _saved):
+        return True, {"prompt_tokens": 2, "completion_tokens": 1}
+
+    res_ok = await renew_slot_cookies(
+        family, rt, 1, raw, probe_email=ok_email, probe_tier=ok_tier, verify_probe=probe_ok
+    )
+    assert res_ok["verified"] is True
+    assert res_ok["health"]["state"] == "ok"
+    assert "登录正常" in res_ok["verify_note"]
+
+    # 2. SessionExpiredError + dead session probe -> marks expired again
+    async def probe_expired(_fam, _info, _saved):
+        raise SessionExpiredError("expired")
+
+    res_exp = await renew_slot_cookies(
+        family,
+        rt,
+        1,
+        raw,
+        probe_email=ok_email,
+        probe_tier=ok_tier,
+        verify_probe=probe_expired,
+        probe_session=probe_dead,
+    )
+    assert res_exp["verified"] is False
+    assert res_exp["health"]["state"] == "expired"
+    assert "仍无效" in res_exp["verify_note"]
+
+    # 3. SessionExpiredError + alive session probe -> stays pending (no false lock)
+    res_alive = await renew_slot_cookies(
+        family,
+        rt,
+        1,
+        raw,
+        probe_email=ok_email,
+        probe_tier=ok_tier,
+        verify_probe=probe_expired,
+        probe_session=probe_alive,
+    )
+    assert res_alive["verified"] is False
+    assert res_alive["health"]["state"] == "pending"
+    assert "待验证" in res_alive["verify_note"]
+
+    # 4. Transient AuthError (403) during cold verify -> stays pending (no false lock)
+    async def probe_403(_fam, _info, _saved):
+        raise AuthError("transient 403")
+
+    res_403 = await renew_slot_cookies(
+        family, rt, 1, raw, probe_email=ok_email, probe_tier=ok_tier, verify_probe=probe_403
+    )
+    assert res_403["verified"] is False
+    assert res_403["health"]["state"] == "pending"
+
+    # 5. Transient timeout -> stays pending (never marks expired)
+    async def probe_timeout(_fam, _info, _saved):
+        raise TimeoutError("upstream slow")
+
+    res_tmp = await renew_slot_cookies(
+        family, rt, 1, raw, probe_email=ok_email, probe_tier=ok_tier, verify_probe=probe_timeout
+    )
+    assert res_tmp["verified"] is False
+    assert res_tmp["health"]["state"] == "pending"
+    assert "待验证" in res_tmp["verify_note"]
+
+    # 6. Preserve Ultra_20X when probe returns Ultra
+    service.accounts["acc_1"].tier = "Ultra_20X"
+    res_20x = await renew_slot_cookies(
+        family, rt, 1, raw, probe_email=ok_email, probe_tier=ok_tier, verify_probe=probe_ok
+    )
+    assert res_20x["ok"] is True
+    assert service.saved_calls[-1]["tier"] == "Ultra_20X"

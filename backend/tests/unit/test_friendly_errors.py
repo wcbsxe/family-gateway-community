@@ -27,10 +27,24 @@ from aistudio_api.family.sessions import current
         (500, "", "临时波动"),
         (200, "已经是中文提示，不要覆盖", "已经是中文提示，不要覆盖"),
         (418, "some uncommon upstream detail", "some uncommon upstream detail"),
+        (
+            502,
+            'Local proof minting failed: 初始化 SpiderMonkey WAA Worker 失败: 读取官网日志上下文: Post "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GetLoggingContext": CORS 预检: context deadline exceeded',
+            "签名握手超时或临时波动",
+        ),
+        (
+            502,
+            "Local proof minting failed after 2 attempts: waa-signer IPC 请求超时 (proof.mint)",
+            "签名握手超时或临时波动",
+        ),
     ],
 )
 def test_humanize_error_categories(status, raw, expected_fragment):
-    assert expected_fragment in humanize_error(status, raw)
+    out = humanize_error(status, raw)
+    assert expected_fragment in out
+    if expected_fragment == "签名握手超时或临时波动":
+        for leaked in ("SpiderMonkey", "GetLoggingContext", "waa-signer"):
+            assert leaked not in out
 
 
 def test_classifier_only_humanizes_inside_family_context():

@@ -39,14 +39,34 @@ function bridge(port,signal,op,group){
   const {slot,group:target,...body}=op;
   return readLocal(port,path+'/'+slot,headers,signal,JSON.stringify(body));
 }
+const ACTIVE_MODELS=['gemini-helium','gemini-4-carbon','gemini-4-neon','gemini-4-hydrogen','gemini-3.8-flash'];
 function health(raw){
   const state=['ok','pending','expired','missing','disabled'].includes(raw?.state)?raw.state:'unknown';
   const cooldowns={};
-  for(const model of ['gemini-helium','gemini-4-carbon','gemini-4-neon','gemini-4-hydrogen','gemini-3.8-flash']){
+  for(const model of ACTIVE_MODELS){
     const until=raw?.cooldowns?.[model];
     if(Number.isSafeInteger(until)&&until>Date.now()&&until<=8640000000000000)cooldowns[model]=until;
   }
   return {state,cooldowns};
+}
+function nonNegInt(v){
+  return Number.isSafeInteger(v)&&v>=0;
+}
+function congestion(raw){
+  if(raw===undefined||raw===null)return {window_min:15,models:{}};
+  if(typeof raw!=='object'||Array.isArray(raw))return {window_min:15,models:{}};
+  const window_min=Number.isSafeInteger(raw.window_min)&&raw.window_min>=1&&raw.window_min<=60?raw.window_min:15;
+  const models={};
+  if(raw.models&&typeof raw.models==='object'&&!Array.isArray(raw.models)){
+    for(const [name,row] of Object.entries(raw.models)){
+      if(!ACTIVE_MODELS.includes(name)||!row||typeof row!=='object'||Array.isArray(row))continue;
+      const {overloaded,succeeded,last_overloaded_ms,avg_wait_s}=row;
+      if(!nonNegInt(overloaded)||overloaded===0||!nonNegInt(succeeded)||!nonNegInt(avg_wait_s)||
+          !nonNegInt(last_overloaded_ms)||last_overloaded_ms>8640000000000000)continue;
+      models[name]={overloaded,succeeded,last_overloaded_ms,avg_wait_s};
+    }
+  }
+  return {window_min,models};
 }
 function expectedCapacity(group,rosterData){
   if(process.env.FAMILY_PANEL_SOCKET){
@@ -66,6 +86,7 @@ async function overview(port,signal,group,expected){
   if(status!==200)throw new Error('offline');
   requireOk(body.allow_shared===testing && body.capacity===cap,'前后端家庭组配置不一致');
   return {admin:true,allow_shared:testing,capacity:body.capacity,paired:!!read('device.json'),
+    congestion:congestion(body.congestion),
     accounts:body.accounts.map(({id,tier,ready,enabled,health:raw})=>({id,tier,ready,enabled,health:health(raw)})),
     lines:body.lines.map(({slot,name,version,account,shared,paused,active,draining,quota})=>
       ({slot,name,version,account,shared,paused,active,draining,quota}))};
@@ -159,4 +180,4 @@ async function handle(req,res,authPort,port){
     send(403,{error:'验证未完成，请刷新后检查状态'});
   }
 }
-module.exports={handle,overview,health};
+module.exports={handle,overview,health,congestion};

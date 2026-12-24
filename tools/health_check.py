@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import math
 import os
 import re
 import subprocess
@@ -179,7 +180,7 @@ PY
 
 _EXTRA_SCRIPT = r"""
 python3 - <<'PY'
-import json, shutil, subprocess
+import json, shutil, subprocess, time
 
 def cmd_out(*args):
     try:
@@ -198,10 +199,31 @@ if shutil.which("haproxy"):
         services["haproxy"] = "active" if "started" in cmd_out("rc-service","haproxy","status") else "inactive"
     else:
         services["haproxy"] = cmd_out("systemctl", "is-active", "haproxy") or "unknown"
+relay_probe = {}
+if RELAY_CHECK:
+    for unit in ("haproxy", "sing-box", "nftables", "vnstat"):
+        if cmd_out("systemctl", "show", unit, "-p", "LoadState", "--value") == "loaded":
+            services[unit] = cmd_out("systemctl", "is-active", unit) or "unknown"
+    relay_probe["bw_month_gb"] = None
+    raw = cmd_out("vnstat", "--json", "m", "1")
+    try:
+        interfaces = json.loads(raw).get("interfaces", [])
+        iface = INTERFACE_NAME
+        if iface:
+            interfaces = [i for i in interfaces if i.get("name") == iface]
+        if len(interfaces) == 1:
+            month = interfaces[0]["traffic"]["month"][-1]
+            date = month["date"]
+            now = time.localtime()
+            if (date["year"], date["month"]) == (now.tm_year, now.tm_mon):
+                relay_probe["bw_month_gb"] = (int(month["rx"]) + int(month["tx"])) / (1024**3)
+    except (KeyError, ValueError, TypeError, IndexError, AttributeError):
+        pass
 load1 = open("/proc/loadavg", encoding="utf-8").read().split()[0]
 print(json.dumps({
     "ok": True,
-    "role": "extra",
+    **relay_probe,
+    "role": "relay" if RELAY_CHECK else "extra",
     "uptime": cmd_out("uptime", "-p"),
     "load1": float(load1),
     "mem_avail_mb": vals.get("MemAvailable", 0),
@@ -290,10 +312,23 @@ def _probe_url(name: str, url: str, expected: int, severity: str) -> dict[str, A
     }
 
 
-def collect_report(*, gateway=None, dual=False, extra_hosts=(), domain=None, wg=None):
-    aliases = ([gateway] if gateway else []) + list(extra_hosts)
+def collect_report(
+    *,
+    gateway=None,
+    dual=False,
+    extra_hosts=(),
+    domain=None,
+    wg=None,
+    relay=None,
+    interface=None,
+):
+    aliases = (
+        ([gateway] if gateway else []) + list(extra_hosts) + ([relay] if relay else [])
+    )
     if not aliases and not domain:
-        raise ValueError("Specify --gateway-host, --extra-host or --domain")
+        raise ValueError(
+            "Specify --gateway-host, --relay-host, --extra-host or --domain"
+        )
     if any(not _SAFE_ALIAS_RE.fullmatch(a) for a in aliases) or len(
         set(aliases)
     ) != len(aliases):
@@ -304,6 +339,10 @@ def collect_report(*, gateway=None, dual=False, extra_hosts=(), domain=None, wg=
         raise ValueError("Gateway required for --dual or --wg-interface")
     if wg is not None and (len(wg) > 15 or not _SAFE_ALIAS_RE.fullmatch(wg)):
         raise ValueError("Invalid interface")
+    if interface is not None and (
+        not relay or not _SAFE_ALIAS_RE.fullmatch(interface) or len(interface) > 15
+    ):
+        raise ValueError("Use a valid interface with --relay-host")
     tasks: dict[str, Any] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         if gateway:
@@ -311,8 +350,11 @@ def collect_report(*, gateway=None, dual=False, extra_hosts=(), domain=None, wg=
                 "WG_NAME", repr(wg)
             )
             tasks[f"host:{gateway}"] = pool.submit(_run_ssh_json, gateway, script)
-        for alias in extra_hosts:
-            tasks[f"host:{alias}"] = pool.submit(_run_ssh_json, alias, _EXTRA_SCRIPT)
+        for alias in [*extra_hosts, *([relay] if relay else [])]:
+            script = _EXTRA_SCRIPT.replace("RELAY_CHECK", repr(alias == relay)).replace(
+                "INTERFACE_NAME", repr(interface)
+            )
+            tasks[f"host:{alias}"] = pool.submit(_run_ssh_json, alias, script)
         if domain:
             for name, path, expected in (
                 ("main_family", "/family", 200),
@@ -343,6 +385,7 @@ def evaluate_alerts(
     disk_warn: int = 85,
     mem_warn_mb: int = 150,
     wg_stale_sec: int = 180,
+    bw_warn_gb: float = 400.0,
 ) -> list[dict[str, str]]:
     alerts: list[dict[str, str]] = []
 
@@ -363,6 +406,20 @@ def evaluate_alerts(
                     "critical",
                     f"svc:{alias}:{svc}",
                     f"{alias} 服务 {svc} 状态异常：{state}",
+                )
+        if "bw_month_gb" in host:
+            used = host["bw_month_gb"]
+            if used is None:
+                add(
+                    "warn",
+                    f"traffic:{alias}",
+                    f"{alias} 无法确定本月流量，请核对 vnStat 和网卡选择",
+                )
+            elif used >= bw_warn_gb:
+                add(
+                    "warn",
+                    f"bw:{alias}",
+                    f"{alias} 本月流量 {used:.2f} GiB，已达到 {bw_warn_gb:g} GiB 提醒值",
                 )
         disk = host.get("disk_pct")
         if isinstance(disk, (int, float)) and disk >= disk_warn:
@@ -503,9 +560,11 @@ def format_text(report: dict[str, Any], alerts: list[dict[str, str]]) -> str:
                 f"{host['wg_age_sec']}s" if host["wg_age_sec"] is not None else "无记录"
             )
             wg_part = f" | WG握手 {wg_val}"
+        used = host.get("bw_month_gb")
+        bw_part = f" | 本月流量 {used:.2f} GiB" if used is not None else ""
         nft_part = f" | nft {host['nft_total_mb']}MB" if "nft_total_mb" in host else ""
         out.append(
-            f"- {alias}: load={host['load1']:.2f} | 内存 {host['mem_avail_mb']}/{host['mem_total_mb']}MiB | 磁盘 {host['disk_pct']}% | 服务 {svcs_ok}/{svcs_tot}{wg_part}{nft_part}"
+            f"- {alias}: load={host['load1']:.2f} | 内存 {host['mem_avail_mb']}/{host['mem_total_mb']}MiB | 磁盘 {host['disk_pct']}% | 服务 {svcs_ok}/{svcs_tot}{wg_part}{nft_part}{bw_part}"
         )
         for grp, gd in (host.get("groups") or {}).items():
             summary = " ".join(
@@ -576,13 +635,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--disk-warn", type=int, default=85)
     parser.add_argument("--mem-warn-mb", type=int, default=150)
     parser.add_argument("--wg-stale-sec", type=int, default=180)
+    parser.add_argument(
+        "--relay-host", help="SSH alias for optional relay service and vnStat checks"
+    )
+    parser.add_argument(
+        "--relay-interface", help="vnStat interface (required if several are tracked)"
+    )
+    parser.add_argument(
+        "--bw-warn-gb",
+        type=float,
+        default=400.0,
+        help="Monthly traffic alert threshold in GiB",
+    )
     args = parser.parse_args(argv)
+    if not math.isfinite(args.bw_warn_gb) or args.bw_warn_gb <= 0:
+        parser.error("Expected a positive finite monthly traffic threshold")
 
     try:
         report = collect_report(
             gateway=args.gateway_host,
             dual=args.dual,
             extra_hosts=args.extra_host,
+            relay=args.relay_host,
+            interface=args.relay_interface,
             domain=args.domain,
             wg=args.wg_interface,
         )
@@ -593,6 +668,7 @@ def main(argv: list[str] | None = None) -> int:
         disk_warn=args.disk_warn,
         mem_warn_mb=args.mem_warn_mb,
         wg_stale_sec=args.wg_stale_sec,
+        bw_warn_gb=args.bw_warn_gb,
     )
 
     event = "alert" if alerts else "ok"

@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
 
+from .congestion import congestion_snapshot
 from .quota_pools import QuotaPools
 from .quota_status import quota_status
 
@@ -65,6 +66,9 @@ def usage_summary(
         if quota_snapshot is not None:
             extra["quota"] = quota_status(
                 db, QuotaPools.load(), member, ACTIVE_MODELS, *quota_snapshot
+            )
+            extra["congestion"] = congestion_snapshot(
+                db, quota_snapshot[0], ACTIVE_MODELS
             )
         for sql in (REQUESTS, ATTEMPTS):
             rows = db.execute(sql, params)

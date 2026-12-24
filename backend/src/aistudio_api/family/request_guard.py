@@ -19,9 +19,9 @@ class Limits(NamedTuple):
 
 # (完整输出, 低思考)，单位为秒。未指明思考档位时使用较宽松的预算。
 LIMITS = {
-    (False, True): Limits(300, 150, 900),
-    (False, False): Limits(720, 240, 1500),
-    (True, True): Limits(480, 180, 1200),
+    (False, True): Limits(600, 240, 1500),
+    (False, False): Limits(720, 300, 1800),
+    (True, True): Limits(600, 240, 1500),
     (True, False): Limits(720, 300, 1800),
 }
 

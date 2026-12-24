@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
 import secrets
 from typing import Any
 
+from aistudio_api.domain.errors import SessionExpiredError
+
 from .admin import health, ready
+from .bindings import Binding
+from .usage import Usage
 
 log = logging.getLogger("aistudio.family.self_import")
 
 MAX_COOKIES_TEXT_CHARS = 256 * 1024
+VERIFY_MODEL = "gemini-3.5-flash-lite"
+VERIFY_TIMEOUT_SECONDS = 12.0
 
 
 class SelfImportError(Exception):
@@ -120,6 +127,65 @@ def _slot_binding(bindings: Any, slot: int):
     )
 
 
+async def _default_verify_probe(
+    family: Any,
+    binding_info: tuple[int, int, str, int],
+    saved: Any,
+) -> tuple[bool, dict[str, int] | None]:
+    route_fn = getattr(family, "route", None)
+    if not callable(route_fn):
+        raise RuntimeError("verify unavailable")
+    slot, version, _account_id, bound_member = binding_info
+    binding = Binding(
+        version=version,
+        slot=slot,
+        member=bound_member,
+        account=saved.id,
+        shared=False,
+    )
+    route = await asyncio.wait_for(route_fn(binding), timeout=VERIFY_TIMEOUT_SECONDS)
+    prepared = await asyncio.wait_for(
+        route.client.prepare_request(
+            prompt="OK",
+            model=VERIFY_MODEL,
+            max_tokens=8,
+            ctx=route.ctx,
+        ),
+        timeout=VERIFY_TIMEOUT_SECONDS,
+    )
+    output = await asyncio.wait_for(
+        route.client.generate_content(model=VERIFY_MODEL, prepared=prepared),
+        timeout=VERIFY_TIMEOUT_SECONDS,
+    )
+    text = getattr(output, "text", None)
+    has_text = isinstance(text, str) and bool(text.strip())
+    if not has_text:
+        candidates = getattr(output, "candidates", None) or []
+        if candidates:
+            cand = candidates[0]
+            parts = getattr(cand, "parts", None)
+            if parts is None:
+                content = getattr(cand, "content", None)
+                parts = getattr(content, "parts", None) or []
+            for p in parts:
+                pt = getattr(p, "text", None)
+                kind = getattr(p, "kind", "text")
+                if kind == "text" and isinstance(pt, str) and pt.strip():
+                    has_text = True
+                    break
+    usage = getattr(output, "usage", None)
+    usage_dict = None
+    if isinstance(usage, dict):
+        p_tok = usage.get("prompt_tokens")
+        c_tok = usage.get("completion_tokens")
+        if isinstance(p_tok, int) and isinstance(c_tok, int):
+            usage_dict = {
+                "prompt_tokens": p_tok,
+                "completion_tokens": c_tok,
+            }
+    return has_text, usage_dict
+
+
 async def _renew_bound_account(
     family: Any,
     runtime_state: Any,
@@ -130,6 +196,8 @@ async def _renew_bound_account(
     actor: str = "member",
     probe_email: Any = None,
     probe_tier: Any = None,
+    verify_probe: Any = None,
+    probe_session: Any = None,
 ) -> dict[str, object]:
     storage_state = extract_single_cookie_input(raw_text)
 
@@ -193,11 +261,15 @@ async def _renew_bound_account(
     probed_tier = None
     with contextlib.suppress(Exception):
         probed_tier = await probe_tier(cookie_dict, auth_user=auth_user, default=None)
-    new_tier = (
-        probed_tier
-        if isinstance(probed_tier, str) and probed_tier.strip()
-        else (account.tier or "Free")
-    )
+    old_tier = account.tier or "Free"
+    if isinstance(probed_tier, str) and probed_tier.strip():
+        new_tier = (
+            "Ultra_20X"
+            if old_tier == "Ultra_20X" and probed_tier == "Ultra"
+            else probed_tier
+        )
+    else:
+        new_tier = old_tier
 
     latest_state = lookup_fn()
     if (
@@ -249,14 +321,79 @@ async def _renew_bound_account(
 
         model_discovery.invalidate_cache()
 
+    verified = False
+    verify_note = "凭据已保存，自动测试遇到上游波动，当前为待验证，可直接发对话使用。"
+    probe_fn = verify_probe if verify_probe is not None else _default_verify_probe
+    try:
+        has_text, usage_info = await probe_fn(
+            family, (slot, version, saved.id, bound_member), saved
+        )
+        if has_text:
+            rec = Usage(family.bindings.db, version)
+            rec.start(VERIFY_MODEL, False, False)
+            rec.route = ("native", "verify_probe", False, False, False, 8)
+            rec.round = 1
+            rec.dispatch()
+            rec.observe(1, 1, 0, 0, 0)
+            rec.delivery = "valid_output"
+            rec.outcome = "terminal"
+            if isinstance(usage_info, dict):
+                p_tok = usage_info.get("prompt_tokens")
+                c_tok = usage_info.get("completion_tokens")
+                if isinstance(p_tok, int) and isinstance(c_tok, int):
+                    rec.counts = {
+                        "prompt_tokens": p_tok,
+                        "completion_tokens": c_tok,
+                    }
+                    rec.finish("reported")
+                else:
+                    rec.finish("unknown")
+            else:
+                rec.finish("unknown")
+            rec.close()
+            verified = True
+            verify_note = "已通过 3.5 Flash Lite 实测验证，状态已转为登录正常。"
+    except SessionExpiredError:
+        alive = True
+        if probe_session is None:
+            from aistudio_api.infrastructure.account.cookie_parser import (
+                probe_aistudio_session,
+            )
+
+            session_probe = probe_aistudio_session
+        else:
+            session_probe = probe_session
+        with contextlib.suppress(Exception):
+            alive, _ = await session_probe(cookie_dict)
+        if not alive:
+            if rotator is not None:
+                record_exp = getattr(rotator, "record_session_expired", None)
+                if callable(record_exp):
+                    record_exp(saved.id, model=VERIFY_MODEL)
+            verify_note = "凭据已保存，但自动测试提示登录态仍无效，请重新登录后导出 Cookies。"
+    except Exception:
+        pass
+
     stats = rotator.get_account_stats(saved.id) if rotator is not None else None
     if actor == "admin":
-        log.info("管理员快速续期凭据完成: slot=%d member=%d", slot, bound_member)
+        log.info(
+            "管理员快速续期凭据完成: slot=%d member=%d verified=%s",
+            slot,
+            bound_member,
+            verified,
+        )
     else:
-        log.info("成员自助续期凭据完成: slot=%d member=%d", slot, bound_member)
+        log.info(
+            "成员自助续期凭据完成: slot=%d member=%d verified=%s",
+            slot,
+            bound_member,
+            verified,
+        )
     return {
         "ok": True,
         "cookie_count": len(raw_cookies),
+        "verified": verified,
+        "verify_note": verify_note,
         "health": health(
             family.bindings.db, saved, stats, ready(family.service, saved)
         ),
@@ -271,6 +408,8 @@ async def renew_member_cookies(
     *,
     probe_email: Any = None,
     probe_tier: Any = None,
+    verify_probe: Any = None,
+    probe_session: Any = None,
 ) -> dict[str, object]:
     return await _renew_bound_account(
         family,
@@ -281,6 +420,8 @@ async def renew_member_cookies(
         actor="member",
         probe_email=probe_email,
         probe_tier=probe_tier,
+        verify_probe=verify_probe,
+        probe_session=probe_session,
     )
 
 
@@ -292,6 +433,8 @@ async def renew_slot_cookies(
     *,
     probe_email: Any = None,
     probe_tier: Any = None,
+    verify_probe: Any = None,
+    probe_session: Any = None,
 ) -> dict[str, object]:
     return await _renew_bound_account(
         family,
@@ -302,4 +445,6 @@ async def renew_slot_cookies(
         actor="admin",
         probe_email=probe_email,
         probe_tier=probe_tier,
+        verify_probe=verify_probe,
+        probe_session=probe_session,
     )

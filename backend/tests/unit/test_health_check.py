@@ -133,6 +133,10 @@ def test_explicit_targets_only(monkeypatch):
         {"extra_hosts": ["-invalid"]},
         {"dual": True, "domain": "example.org"},
         {"gateway": "demo", "wg": "bad value"},
+        {"relay": "-invalid"},
+        {"relay": "demo", "interface": "bad value"},
+        {"relay": "demo", "gateway": "demo"},
+        {"domain": "example.org", "interface": "eth0"},
     ):
         with pytest.raises(ValueError):
             hc.collect_report(**opts)
@@ -160,3 +164,32 @@ def test_configured_probes(monkeypatch):
         ("https://example.org/family", 200),
         ("https://example.org/family/api/usage", 401),
     ]
+
+
+def test_relay_probe_is_opt_in(monkeypatch):
+    hc = _load_module()
+
+    def fake_host(alias, script):
+        compile(chr(10).join(script.splitlines()[2:-1]), "remote-test", "exec")
+        assert ("if True:" in script) == (alias == "edge")
+        assert "iface = 'eth0'" in script
+        return {"ok": True}
+
+    monkeypatch.setattr(hc, "_run_ssh_json", fake_host)
+    report = hc.collect_report(extra_hosts=["other"], relay="edge", interface="eth0")
+    assert set(report["hosts"]) == {"edge", "other"}
+
+
+def test_monthly_traffic_warning():
+    hc = _load_module()
+    node = {"ok": True}
+    report = {"hosts": {"edge": node}}
+    for usage, expected in [
+        (399.999, []),
+        (400, ["bw:edge"]),
+        (None, ["traffic:edge"]),
+    ]:
+        node["bw_month_gb"] = usage
+        assert [a["key"] for a in hc.evaluate_alerts(report)] == expected
+    node["bw_month_gb"] = 410
+    assert hc.evaluate_alerts(report, bw_warn_gb=450) == []

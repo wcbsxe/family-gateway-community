@@ -15,14 +15,54 @@ const familyCookies=familyUsageModule.configureCookies(dest);
 const device=require('./family-device/index.js');
 const familyPage=fs.readFileSync(__dirname+'/family.html');
 const familyScript=fs.readFileSync(__dirname+'/family.js');
-// New API 可能为上游错误追加结束帧。只在明确收到错误事件后停止转发。
+function sseNoticeChunk(code,message,model='gateway'){
+  const tag=Number.isInteger(code)&&code>=400?' '+code:'';
+  const detail=typeof message==='string'&&message.trim()?message.trim().slice(0,512):'请求未完成，请稍后重试。';
+  const content='\n\n⚠️ [网关提示'+tag+'] '+detail+'\n（此为系统报错提示，删掉本楼重试即可，勿直接续写）';
+  const chunk={id:'gw-err-'+Date.now(),object:'chat.completion.chunk',created:Math.floor(Date.now()/1000),
+    model:typeof model==='string'&&model.trim()?model.trim().slice(0,120):'gateway',
+    choices:[{index:0,delta:{role:'assistant',content},finish_reason:'stop'}]};
+  return 'data: '+JSON.stringify(chunk)+'\n\ndata: [DONE]\n\n';
+}
+function hasVisibleDelta(event){
+  if(!event||typeof event!=='object')return false;
+  if(Array.isArray(event.choices)){
+    return event.choices.some(c=>{
+      const d=c?.delta,m=c?.message;
+      return (typeof d?.content==='string'&&d.content.length>0)||
+        (typeof d?.reasoning_content==='string'&&d.reasoning_content.length>0)||
+        (typeof d?.reasoning==='string'&&d.reasoning.length>0)||
+        (Array.isArray(d?.tool_calls)&&d.tool_calls.length>0)||
+        Boolean(d?.function_call)||
+        (typeof m?.content==='string'&&m.content.length>0)||
+        (Array.isArray(m?.tool_calls)&&m.tool_calls.length>0);
+    });
+  }
+  return !event.error;
+}
+// New API 可能为上游错误追加结束帧。只在明确收到错误事件后停止转发；
+// 若流式回复全程无任何有效正文/思考/工具调用即结束，补发中文提示避免空白气泡。
 // 同时在完整行/事件边界补发空闲保活注释，防止首包后长静默被边缘代理断开。
-function streamFilter(stats,res){
-  let pending='',failed=false,ended=false,atEventBoundary=true,timer=null;
+function streamFilter(stats,res,model){
+  let pending='',failed=false,sawPayload=false,ended=false,atEventBoundary=true,timer=null;
   const stop=()=>{
     ended=true;
     if(timer){clearTimeout(timer);timer=null;}
   };
+  // 用 latin1 暂存分块字节，完整收到一行后再按 UTF-8 解析错误正文。
+  function inspectLine(target,line){
+    if(!/^data:\s*\{/.test(line))return;
+    let event;
+    try{event=JSON.parse(Buffer.from(line.slice(5),'latin1').toString('utf8'))}catch{return}
+    if(event?.error){
+      failed=true;stats.streamError=true;
+      stop();
+      const code=Number.isInteger(event.error.code)?event.error.code:null;
+      const msg=typeof event.error.message==='string'?event.error.message:'';
+      target.push('\n');
+      target.push(Buffer.from(sseNoticeChunk(code,msg,model),'utf8'));
+    }else if(hasVisibleDelta(event))sawPayload=true;
+  }
   let stream;
   const arm=()=>{
     if(timer){clearTimeout(timer);timer=null;}
@@ -47,21 +87,45 @@ function streamFilter(stats,res){
       while((pos=pending.indexOf('\n'))>=0){
         const line=pending.slice(0,pos+1);
         pending=pending.slice(pos+1);
+        const wasBoundary=atEventBoundary;
         atEventBoundary=line==='\n'||line==='\r\n';
-        this.push(Buffer.from(line,'latin1'));
-        if(/^data:\s*\{/.test(line)&&line.includes('"error"')){
-          let event;
-          try{event=JSON.parse(line.slice(5))}catch{}
-          if(event?.error){
-            failed=true;stats.streamError=true;
+        if(/^data:\s*\[DONE\]\s*$/.test(line)){
+          if(!sawPayload){
+            failed=true;stats.emptyStreamNotice=true;
             stop();
-            this.push('\n');pending='';break;
+            if(!wasBoundary)this.push('\n');
+            this.push(Buffer.from(sseNoticeChunk(504,'上游超时或未返回有效内容，请稍后重试。',model),'utf8'));
+            pending='';break;
           }
+          this.push(Buffer.from(line,'latin1'));
+          continue;
         }
+        this.push(Buffer.from(line,'latin1'));
+        inspectLine(this,line);
+        if(failed){pending='';break;}
       }
       cb();
     },
-    flush(cb){stop();if(pending)this.push(Buffer.from(pending,'latin1'));cb()},
+    flush(cb){
+      stop();
+      if(pending){
+        if(!failed&&!sawPayload&&/^data:\s*\[DONE\]\s*$/.test(pending)){
+          pending='';
+        }else{
+          this.push(Buffer.from(pending,'latin1'));
+          this.push('\n');
+          atEventBoundary=false;
+          inspectLine(this,pending);
+          pending='';
+        }
+      }
+      if(!failed&&!sawPayload){
+        stats.emptyStreamNotice=true;
+        if(!atEventBoundary)this.push('\n');
+        this.push(Buffer.from(sseNoticeChunk(504,'上游超时或未返回有效内容，请稍后重试。',model),'utf8'));
+      }
+      cb();
+    },
     destroy(err,cb){stop();cb(err);}
   });
   res.once('close',stop);
@@ -72,7 +136,7 @@ function streamFilter(stats,res){
 }
 // 只在等待上游时保活。短请求保留真实 HTTP 状态，迟到的错误使用协议内错误。
 function keepAlive(req,res,stats){
-  let chunks=[],timer,stream,started=false,closed=false;
+  let chunks=[],timer,stream,model='gateway',started=false,closed=false;
   const clear=()=>{clearInterval(timer);chunks=null;closed=true};
   res.once('close',clear);
   req.on('data',chunk=>{
@@ -88,6 +152,7 @@ function keepAlive(req,res,stats){
           const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));
           if(!body||typeof body!=='object'||Array.isArray(body))return clear();
           stream=body.stream===true;
+          if(typeof body.model==='string'&&body.model.trim())model=body.model.trim().slice(0,120);
         }catch{return clear()}
         chunks=null;
         started=true;
@@ -103,11 +168,12 @@ function keepAlive(req,res,stats){
     clear,
     get started(){return started},
     get stream(){return stream},
+    get model(){return model},
     fail(code,message){
       clear();
       if(res.destroyed||res.writableEnded)return;
       const payload=JSON.stringify({error:{message,type:'gateway_error',code}});
-      res.end(stream?'data: '+payload+'\n\n':payload);
+      res.end(stream?'data: '+payload+'\n\n'+sseNoticeChunk(code,message,model):payload);
     }
   };
 }
@@ -202,7 +268,7 @@ const server=http.createServer((req,res)=>{
     if(!beat?.started)res.writeHead(reply.statusCode,headers);
     reply.on('error',()=>res.destroy());
     res.once('close',()=>reply.destroy());
-    if(filter)reply.pipe(streamFilter(stats,res)).pipe(res);
+    if(filter)reply.pipe(streamFilter(stats,res,beat?.model)).pipe(res);
     else reply.pipe(res);
   });
   upstream.on('error',()=>{
@@ -235,4 +301,8 @@ server.on('upgrade',(req,socket,head)=>{
   });
   up.end();
 });
+server.timeout=0;
+server.requestTimeout=600000;
+server.headersTimeout=60000;
+server.keepAliveTimeout=65000;
 server.listen(port,'127.0.0.1');

@@ -40,9 +40,31 @@ function cooldown(row,health,model){
   const until=health?.cooldowns?.[model];
   if(until>Date.now())add(row,'p','冷却中，预计 '+date(until)+' 恢复（北京时间）','warn metric');
 }
+function renderCongestion(congestion){
+  const box=el('congestion');
+  if(!box)return;
+  box.replaceChildren();
+  const entries=Object.entries(congestion?.models||{})
+    .filter(([,v])=>v&&v.overloaded>=2)
+    .sort((a,b)=>b[1].overloaded-a[1].overloaded);
+  if(!entries.length){box.hidden=true;return;}
+  const parts=entries.map(([key,v])=>{
+    const name=titles[key]||key;
+    const wait=v.avg_wait_s>0?'，均等约 '+v.avg_wait_s+' 秒':'';
+    return name+'（'+v.overloaded+' 次 503'+wait+'）';
+  });
+  const hasCarbon=entries.some(([key])=>key==='gemini-4-carbon');
+  const tip=hasCarbon
+    ?'大上下文请求更容易超时，建议暂时切换 4 Neon / 3.8 Flash，或精简世界书与历史长度后重试。'
+    :'大上下文请求更容易超时，建议稍等片刻、精简上下文或临时切换其他模型。';
+  add(box,'b','上游高峰拥挤提示');
+  add(box,'small','近 '+(congestion.window_min||15)+' 分钟全服检测到 '+parts.join('、')+'。'+tip);
+  box.hidden=false;
+}
 let selectedGroup='family01';
 function render(data,user){
   if(data.admin)return renderAdmin(data);
+  renderCongestion(data.congestion);
   el('heading').textContent=data.group?groupName(data.group)+' · 我的用量':'我的用量';
   const {window:w,pools}=data.quota;
   const status=describe(data.health);
@@ -94,6 +116,7 @@ function render(data,user){
   el('content').hidden=false;
 }
 function renderAdmin(data){
+  renderCongestion(data.congestion);
   const root=el('admin');
   root.replaceChildren();
   root.hidden=false;el('notice').hidden=true;
@@ -191,6 +214,7 @@ function renderAdmin(data){
       const renew=add(details,'details','','renew adminrenew');
       renew.open=acc?.health?.state==='expired'||acc?.health?.state==='missing';
       add(renew,'summary','快速续期原号 Cookies（免密钥 · 仅限当前绑定原号）');
+      add(renew,'p','保存成功后会自动发送一次 3.5 Flash Lite 短请求验证登录状态，可能消耗该账号的额度。');
       const area=add(renew,'textarea');
       area.rows=3;area.autocomplete='off';area.spellcheck=false;
       area.placeholder='粘贴该成员原绑定 Google 号的 Cookies，或点下方选择 .json 文件';
@@ -269,6 +293,8 @@ function clear(){
   if(cf)cf.value='';
   if(cm)cm.textContent='';
   if(rb)rb.open=false;
+  const cg=el('congestion');
+  if(cg){cg.replaceChildren();cg.hidden=true;}
   for(const key of ['identity','health','cards','tokens','summary','reset','history','extra','notice'])el(key).replaceChildren();
   el('notice').hidden=false;
 }
@@ -385,9 +411,12 @@ async function postCookieRenewal(extra,msg,input,submit){
       return;
     }
     const count=result.cookie_count;
+    const tip=result.verify_note
+      ?'已保存 '+count+' 条 Cookie：'+result.verify_note
+      :'已更新 '+count+' 条 Cookie，状态已刷新。';
     await load();
-    if(session&&el('cookieMsg')&&!extra.slot)el('cookieMsg').textContent='已更新 '+count+' 条 Cookie，状态已刷新。';
-    else if(session&&extra.slot)alert('已更新 '+count+' 条 Cookie，状态已刷新。');
+    if(session&&el('cookieMsg')&&!extra.slot)el('cookieMsg').textContent=tip;
+    else if(session&&extra.slot)alert(tip);
   }catch{
     if(id===generation&&msg)msg.textContent='网络异常，请稍后重试。';
   }finally{

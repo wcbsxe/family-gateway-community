@@ -10,10 +10,23 @@ _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 def humanize_error(status: int, message: str) -> str:
     """Translate common non-Chinese upstream errors without leaking raw internals."""
     text = message.strip() if isinstance(message, str) else ""
+    low = text.lower()
+
+    # 0. Internal WAA signer / proof minting errors (may contain mixed Chinese/English)
+    if any(
+        k in low
+        for k in (
+            "waa-signer",
+            "waa worker",
+            "spidermonkey",
+            "local proof minting",
+            "getloggingcontext",
+        )
+    ):
+        return "上游签名握手超时或临时波动，请稍等几秒重试。"
+
     if text and _CJK_RE.search(text):
         return text
-
-    low = text.lower()
 
     # 1. Safety / content policy / recitation blocks
     if any(

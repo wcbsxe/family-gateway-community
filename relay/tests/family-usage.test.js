@@ -234,7 +234,7 @@ test('自助原号续期按组隔离、限流、校验格式且不泄露内部�
 
   const seen = [];
   let replyStatus = 200;
-  let replyBody = {ok: true, cookie_count: 3, health: {state: 'pending', cooldowns: {}}, secret: 'hidden'};
+  let replyBody = {ok: true, cookie_count: 3, verified: true, verify_note: '已验证', health: {state: 'ok', cooldowns: {}}, secret: 'hidden'};
   const backend = target => (req, res) => {
     let raw = '';
     req.on('data', d => raw += d);
@@ -262,7 +262,7 @@ test('自助原号续期按组隔离、限流、校验格式且不泄露内部�
   assert.equal((await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({group: 'family02', slot: 9, cookies: 'demo=fixture'})})).status, 400);
   const adminOk2 = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({group: 'family02', slot: 2, cookies: 'demo=fixture'})});
   assert.equal(adminOk2.status, 200);
-  assert.deepEqual(await adminOk2.json(), {ok: true, cookie_count: 3, health: {state: 'pending', cooldowns: {}}});
+  assert.deepEqual(await adminOk2.json(), {ok: true, cookie_count: 3, verified: true, verify_note: '已验证', health: {state: 'ok', cooldowns: {}}});
   assert.equal(seen[0][0], 'b');
   assert.equal(seen[0][1], '/api/family/control/2/cookies');
   assert.equal(seen[0][4], 'ctrl-two');
@@ -282,7 +282,7 @@ test('自助原号续期按组隔离、限流、校验格式且不泄露内部�
   const ok = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({cookies: 'demo=fixture'})});
   assert.equal(ok.status, 200);
   const okBody = await ok.json();
-  assert.deepEqual(okBody, {ok: true, cookie_count: 3, health: {state: 'pending', cooldowns: {}}});
+  assert.deepEqual(okBody, {ok: true, cookie_count: 3, verified: true, verify_note: '已验证', health: {state: 'ok', cooldowns: {}}});
   assert.equal(seen.length, 1);
   assert.equal(seen[0][0], 'b');
   assert.equal(seen[0][1], '/api/family/me/cookies');
@@ -312,4 +312,47 @@ test('自助原号续期按组隔离、限流、校验格式且不泄露内部�
   user.id = 3; user.group = 'family01';
   const big = await fetch(url, {method: 'POST', headers: hdr, body: JSON.stringify({cookies: 'x'.repeat(260 * 1024)})});
   assert.equal(big.status, 413);
+});
+
+test('拥挤感知白名单过滤异常字段，跨组匿名合并且单次或过期不告警', async t => {
+  const {mergeCongestion} = require('../family-usage');
+  const {congestion} = require('../family-device/index.js');
+  const now = 1_800_000_000_000;
+
+  const cleaned = congestion({
+    window_min: 15,
+    extra: 'secret',
+    models: {
+      'gemini-4-carbon': {overloaded: 1, succeeded: 2, last_overloaded_ms: now - 30_000, avg_wait_s: 120, member: 'private'},
+      'evil-model': {overloaded: 9, succeeded: 0, last_overloaded_ms: now, avg_wait_s: 50},
+      'gemini-4-neon': {overloaded: 0, succeeded: 1, last_overloaded_ms: now, avg_wait_s: 10},
+      'gemini-3.8-flash': {overloaded: -1, succeeded: 0, last_overloaded_ms: now, avg_wait_s: 10},
+    },
+  });
+  assert.deepEqual(cleaned, {
+    window_min: 15,
+    models: {
+      'gemini-4-carbon': {overloaded: 1, succeeded: 2, last_overloaded_ms: now - 30_000, avg_wait_s: 120},
+    },
+  });
+
+  const cache = new Map();
+  // Single 503 stays suppressed
+  assert.deepEqual(mergeCongestion(cache, 'family01', cleaned, now).models, {});
+  // Adding 1 503 from family02 reaches threshold=2 with weighted avg_wait_s
+  const f2 = congestion({
+    window_min: 15,
+    models: {
+      'gemini-4-carbon': {overloaded: 1, succeeded: 0, last_overloaded_ms: now - 10_000, avg_wait_s: 200},
+    },
+  });
+  const merged = mergeCongestion(cache, 'family02', f2, now);
+  assert.deepEqual(merged, {
+    window_min: 15,
+    models: {
+      'gemini-4-carbon': {overloaded: 2, succeeded: 2, last_overloaded_ms: now - 10_000, avg_wait_s: 160},
+    },
+  });
+  // Stale (>10m) is suppressed
+  assert.deepEqual(mergeCongestion(cache, null, null, now + 11 * 60_000).models, {});
 });

@@ -74,8 +74,42 @@ function summary(data) {
     by_binding:data.by_binding.map(row => ({binding:number(row.binding), ...model(row)}))};
 }
 
+const CONGESTION_CACHE_TTL_MS = 10 * 60 * 1000;
+const CONGESTION_RECENT_MS = 10 * 60 * 1000;
+const CONGESTION_MIN_COUNT = 2;
+function mergeCongestion(cache, groupKey, fresh, now = Date.now()) {
+  if (fresh) cache.set(groupKey, {data: fresh, at: now});
+  for (const [key, entry] of cache) {
+    if (now - entry.at > CONGESTION_CACHE_TTL_MS) cache.delete(key);
+  }
+  const agg = {};
+  for (const entry of cache.values()) {
+    for (const [name, row] of Object.entries(entry.data?.models || {})) {
+      const cur = agg[name] || {overloaded: 0, succeeded: 0, last_overloaded_ms: 0, waitTotal: 0};
+      cur.overloaded += row.overloaded;
+      cur.succeeded += row.succeeded;
+      if (row.last_overloaded_ms > cur.last_overloaded_ms) cur.last_overloaded_ms = row.last_overloaded_ms;
+      cur.waitTotal += row.overloaded * row.avg_wait_s;
+      agg[name] = cur;
+    }
+  }
+  const models = {};
+  for (const [name, cur] of Object.entries(agg)) {
+    if (cur.overloaded >= CONGESTION_MIN_COUNT && cur.last_overloaded_ms > 0 &&
+        now - cur.last_overloaded_ms <= CONGESTION_RECENT_MS) {
+      models[name] = {
+        overloaded: cur.overloaded,
+        succeeded: cur.succeeded,
+        last_overloaded_ms: cur.last_overloaded_ms,
+        avg_wait_s: Math.round(cur.waitTotal / cur.overloaded),
+      };
+    }
+  }
+  return {window_min: 15, models};
+}
+
 const {GROUPS: groups, loadRoster: roster} = require('./family-roster');
-async function dashboard(port,signal,members){
+async function dashboard(port,signal,members,congestionCache){
   const views=await Promise.all(groups.map(async group=>{
     try{
       const view=await device.overview(port,AbortSignal.any([signal,AbortSignal.timeout(3200)]),group,members[group].length);
@@ -88,10 +122,16 @@ async function dashboard(port,signal,members){
     }catch{return {group,offline:true}}
   }));
   if(views.every(v=>v.offline))throw Error('offline');
-  return {admin:true,groups:views,paired:views.some(v=>v.paired)};
+  const now=Date.now();
+  for(const view of views){
+    if(!view.offline && congestionCache)congestionCache.set(view.group,{data:view.congestion,at:now});
+  }
+  const merged=congestionCache?mergeCongestion(congestionCache,null,null,now):{window_min:15,models:{}};
+  return {admin:true,groups:views,paired:views.some(v=>v.paired),congestion:merged};
 }
 
 function handler(authPort, usagePort, key) {
+  const congestionCache = new Map();
   return async (req, res) => {
     function send(status, data) {
       if (res.destroyed) return;
@@ -114,10 +154,10 @@ function handler(authPort, usagePort, key) {
       const {member,admin,group,role} = await identity(req, authPort, controller.signal);
       const members=process.env.FAMILY_PANEL_SOCKET?roster():null;
       if (admin) {
-        if(members)return send(200,await dashboard(usagePort,controller.signal,members));
+        if(members)return send(200,await dashboard(usagePort,controller.signal,members,congestionCache));
         const overview=await device.overview(usagePort,controller.signal);
         for(const row of overview.lines)row.quota=quota(row.quota);
-        return send(200,overview);
+        return send(200,{...overview,congestion:mergeCongestion(congestionCache,'single',overview.congestion)});
       }
       if(members && (role!==1||!groups.includes(group)||!members[group].some(m=>String(m.id)===member)))
         throw new FamilyError(403,'未加入此家庭组');
@@ -128,7 +168,8 @@ function handler(authPort, usagePort, key) {
       if (status === 403) throw new FamilyError(403, '成员未绑定或线路已暂停');
       if (status === 400) throw new FamilyError(400, '时间范围无效');
       if (status !== 200) throw new Error('ledger unavailable');
-      send(200, {...summary(body),group:members?group:undefined});
+      const merged = mergeCongestion(congestionCache, members ? group : 'single', device.congestion(body.congestion));
+      send(200, {...summary(body),congestion:merged,group:members?group:undefined});
     } catch (err) {
       if (err instanceof FamilyError) return send(err.status, {error:err.message});
       send(503, {error:'暂时无法查询个人用量，请稍后重试'});
@@ -175,7 +216,7 @@ function cookiesHandler(authPort, usagePort, key, opts = {}) {
   const maxAttempts = opts.maxAttempts ?? 3;
   const adminMaxAttempts = opts.adminMaxAttempts ?? 10;
   const maxBytes = opts.maxBytes ?? 256 * 1024;
-  const timeoutMs = opts.timeoutMs ?? 25000;
+  const timeoutMs = opts.timeoutMs ?? 28000;
   const attempts = new Map();
 
   return async (req, res) => {
@@ -268,6 +309,8 @@ function cookiesHandler(authPort, usagePort, key, opts = {}) {
         return send(200, {
           ok: true,
           cookie_count: number(body?.cookie_count),
+          verified: body?.verified === true,
+          verify_note: typeof body?.verify_note === 'string' ? body.verify_note.trim().slice(0, 120) : '',
           health: device.health(body?.health)
         });
       }
@@ -321,4 +364,4 @@ function configureCookies(authPort) {
   return cookiesHandler(authPort, port, null);
 }
 
-module.exports = {configure, handler, configureCookies, cookiesHandler};
+module.exports = {configure, handler, configureCookies, cookiesHandler, mergeCongestion};

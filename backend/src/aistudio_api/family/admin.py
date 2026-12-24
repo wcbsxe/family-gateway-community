@@ -8,6 +8,7 @@ from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 
+from .congestion import congestion_snapshot
 from .profile import member_names
 from .quota_pools import QuotaPools
 from .usage_summary import ACTIVE_MODELS
@@ -96,7 +97,8 @@ def snapshot(path: Path, rows, accounts, daily):
             row["quota"] = quota_status(
                 db, pools, row["member"], ACTIVE_MODELS, now, tiers, daily
             )
-    return {"lines": rows, "accounts": accounts}
+        congestion = congestion_snapshot(db, now, ACTIVE_MODELS)
+    return {"lines": rows, "accounts": accounts, "congestion": congestion}
 
 
 async def change(family, slot, cmd, timeout=120):

@@ -123,7 +123,7 @@ test('失效时自动展开原号续期区，提交与清空会立即清除输�
     if(url.includes('refresh'))return {ok:true,json:()=>({success:true,data:{access_token:'mock',user:{id:2}}})};
     if(url==='/family/api/cookies'){
       posted.push(JSON.parse(opts.body));
-      return {ok:true,json:()=>({ok:true,cookie_count:2,health:{state:'pending',cooldowns:{}}})};
+      return {ok:true,json:()=>({ok:true,cookie_count:2,verified:true,verify_note:'已通过 3.5 Flash Lite 实测验证。',health:{state:'ok',cooldowns:{}}})};
     }
     return {ok:true,json:()=>({health:{state:'expired',cooldowns:{}},quota:{window:{reset_ms:1},pools:{}},
       totals:{attempts:0,total_tokens:0,input_tokens:0,output_tokens:0,partial_tokens:0,cached_tokens:0,thinking_tokens:0}})};
@@ -137,7 +137,8 @@ test('失效时自动展开原号续期区，提交与清空会立即清除输�
   assert.equal(nodes.cookieInput.value,'');
   assert.equal(posted.length,1);
   assert.deepEqual(posted[0],{cookies:'demo=fixture'});
-  assert.match(nodes.cookieMsg.textContent,/已更新 2 条/);
+  assert.match(nodes.cookieMsg.textContent,/已保存 2 条/);
+  assert.match(nodes.cookieMsg.textContent,/3\.5 Flash Lite/);
   nodes.cookieInput.value='demo=fixture';
   document.hidden=true;
   events.visibilitychange();
@@ -154,7 +155,7 @@ test('管理员线路展开区支持免密钥快速续期原号 Cookies 并自�
     if(url.includes('refresh'))return {ok:true,json:()=>({success:true,data:{access_token:'mock',user:{id:1}}})};
     if(url==='/family/api/cookies'){
       posted.push(JSON.parse(opts.body));
-      return {ok:true,json:()=>({ok:true,cookie_count:3,health:{state:'pending',cooldowns:{}}})};
+      return {ok:true,json:()=>({ok:true,cookie_count:3,verified:true,verify_note:'已通过 3.5 Flash Lite 实测验证。',health:{state:'ok',cooldowns:{}}})};
     }
     return {ok:true,json:()=>({admin:true,groups:[{group:'family01',capacity:5,paired:false,
       accounts:[{id:'a1',tier:'Ultra',ready:true,enabled:true,health:{state:'expired',cooldowns:{}}}],
@@ -179,5 +180,35 @@ test('管理员线路展开区支持免密钥快速续期原号 Cookies 并自�
   await goBtn.onclick();
   assert.equal(area.value,'');
   assert.deepEqual(posted,[{group:'family01',slot:1,cookies:'demo=fixture'}]);
-  assert.match(alerts[0],/已更新 3 条/);
+  assert.match(alerts[0],/已保存 3 条/);
+  assert.match(alerts[0],/3\.5 Flash Lite/);
+});
+
+test('成员与管理员视图在拥挤时展示提示条，无拥挤或隐藏页面时自动收起',()=>{
+  const nodes={};
+  const node=(tag='')=>({tag,hidden:false,style:{},value:'',open:false,children:[],append(n){this.children.push(n);return n},
+    setAttribute(){},replaceChildren(){this.textContent='';this.children=[]}});
+  const document={hidden:false,getElementById:id=>nodes[id]??=node(),createElement:node,addEventListener(){}};
+  const ctx={document,window:document};
+  vm.runInNewContext(script,ctx);
+  const text=n=>[n.textContent,...(n.children||[]).map(text)].join(' ');
+
+  const baseMember={health:{state:'ok',cooldowns:{}},quota:{window:{reset_ms:1},pools:{}},
+    totals:{attempts:0,requests:0,not_sent:0,retries:0,continuations:0,reported:0,unknown:0,pending:0,partial:0,total_tokens:0,input_tokens:0,output_tokens:0,partial_tokens:0,cached_tokens:0,thinking_tokens:0}};
+  ctx.render({...baseMember,congestion:{window_min:15,models:{}}}, {id:2});
+  assert.equal(nodes.congestion.hidden,true);
+
+  ctx.render({...baseMember,congestion:{window_min:15,models:{'gemini-4-carbon':{overloaded:3,succeeded:1,last_overloaded_ms:Date.now(),avg_wait_s:180}}}}, {id:2});
+  assert.equal(nodes.congestion.hidden,false);
+  assert.match(text(nodes.congestion),/4 Carbon（3 次 503，均等约 180 秒）/);
+  assert.match(text(nodes.congestion),/4 Neon \/ 3\.8 Flash/);
+
+  ctx.renderAdmin({groups:[{group:'family01',capacity:5,accounts:[],lines:[],paired:true}],
+    congestion:{window_min:15,models:{'gemini-4-neon':{overloaded:2,succeeded:0,last_overloaded_ms:Date.now(),avg_wait_s:90}}}});
+  assert.equal(nodes.congestion.hidden,false);
+  assert.match(text(nodes.congestion),/4 Neon（2 次 503，均等约 90 秒）/);
+
+  ctx.clear();
+  assert.equal(nodes.congestion.hidden,true);
+  assert.equal(nodes.congestion.children.length,0);
 });

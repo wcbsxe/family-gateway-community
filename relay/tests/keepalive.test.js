@@ -44,7 +44,17 @@ test('保活不改变快速错误，慢请求保留 JSON、SSE 和迟到的错�
     assert.ok(body.startsWith(stream?': keep-alive\n\n':' \n'));
     if(kind==='sse')assert.ok(body.endsWith('data: {"ok":true}\n\ndata: [DONE]\n\n'));
     else if(kind==='json')assert.equal(JSON.parse(body).ok,true);
-    else assert.equal(JSON.parse(stream?body.split('data: ')[1]:body).error.message,'length');
+    else if(kind==='late'){
+      assert.equal(JSON.parse(body).error.message,'length');
+    }else{
+      const frames=body.split('\n').filter(l=>l.startsWith('data: ')&&l!=='data: [DONE]').map(l=>JSON.parse(l.slice(6)));
+      assert.equal(frames.length,2);
+      assert.deepEqual(frames[0],{error:{message:'length',type:'gateway_error',code:502}});
+      assert.equal(frames[1].object,'chat.completion.chunk');
+      assert.match(frames[1].choices[0].delta.content,/网关提示 502/);
+      assert.match(frames[1].choices[0].delta.content,/length/);
+      assert.ok(body.endsWith('data: [DONE]\n\n'));
+    }
   }));
 });
 
@@ -130,10 +140,16 @@ test('流中 SSE 静默保活不破坏半行/事件，出错后立即停发', {t
   assert.match(eventMid,/^data: \{"mid":1\}\n(?:: keep-alive\n)+\ndata: \[DONE\]\n\n$/,'expected single-newline keep-alive comment(s) without extra blank line: '+JSON.stringify(eventMid));
   assert.deepEqual(JSON.parse(eventMid.split('\n').find(l=>l.startsWith('data: ')).slice(6)),{mid:1});
 
-  // 4. stream-error: trailing data suppressed and no keep-alive after error frame
+  // 4. stream-error: trailing data suppressed, no keep-alive after error, dual fallback chunk appended
   assert.equal(streamErr.includes('trailing'),false,'trailing data should be dropped');
   assert.equal(streamErr.includes(': keep-alive'),false,'keep-alive must stop after stream error');
-  assert.deepEqual(JSON.parse(streamErr.split('\n').find(l=>l.startsWith('data: ')).slice(6)),{error:{message:'boom'}});
+  const errFrames=streamErr.split('\n').filter(l=>l.startsWith('data: ')&&l!=='data: [DONE]').map(l=>JSON.parse(l.slice(6)));
+  assert.equal(errFrames.length,2);
+  assert.deepEqual(errFrames[0],{error:{message:'boom'}});
+  assert.equal(errFrames[1].object,'chat.completion.chunk');
+  assert.match(errFrames[1].choices[0].delta.content,/网关提示/);
+  assert.match(errFrames[1].choices[0].delta.content,/boom/);
+  assert.ok(streamErr.endsWith('data: [DONE]\n\n'));
 
   // 5. pre-and-mid: keep-alive emitted both before headers and after first SSE event
   const paMarker='data: {"a":1}\n\n';
@@ -142,5 +158,80 @@ test('流中 SSE 静默保活不破坏半行/事件，出错后立即停发', {t
   assert.ok(preAndMid.slice(0,paIdx).includes(': keep-alive\n\n'),'missing pre-header keep-alive');
   assert.ok(preAndMid.slice(paIdx+paMarker.length).includes(': keep-alive\n\n'),'missing mid-stream keep-alive');
   assert.ok(preAndMid.endsWith('data: [DONE]\n\n'),'missing DONE trailer');
+});
+
+test('空 SSE 流自动补发中文提示，正常正文/思考/工具调用不受影响', {timeout:15000},async t=>{
+  const origin=http.createServer((req,res)=>{
+    req.resume();
+    const kind=req.headers['x-case'];
+    const sseHeaders={'Content-Type':'text/event-stream; charset=utf-8'};
+    if(kind==='fast'){
+      res.writeHead(401,{'Content-Type':'application/json'});
+      return res.end('{"error":{"message":"unauth"}}');
+    }
+    res.writeHead(200,sseHeaders);
+    if(kind==='unicode-error'||kind==='unicode-eof'){
+      const bytes=Buffer.from('data: {"error":{"message":"上游拥挤","code":503}}');
+      const split=bytes.indexOf('上')+1;
+      res.write(bytes.subarray(0,split));
+      return res.end(Buffer.concat([bytes.subarray(split),Buffer.from(kind==='unicode-eof'?'':'\n\n')]));
+    }
+    if(kind==='bare-done')return res.end('data: [DONE]\n\n');
+    if(kind==='empty-delta')return res.end(
+      'data: {"id":"1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}\n\n'+
+      'data: {"id":"1","object":"chat.completion.chunk","choices":[]}\n\n'+
+      'data: [DONE]\n\n'
+    );
+    if(kind==='empty-eof')return res.end('');
+    if(kind==='content-ok')return res.end(
+      'data: {"id":"2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}]}\n\n'+
+      'data: [DONE]\n\n'
+    );
+    if(kind==='thinking-ok')return res.end(
+      'data: {"id":"3","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"reasoning_content":"hmm"}}]}\n\n'+
+      'data: [DONE]\n\n'
+    );
+    if(kind==='tool-ok')return res.end(
+      'data: {"id":"4","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"t1"}]}}]}\n\n'+
+      'data: [DONE]\n\n'
+    );
+  });
+  const dest=await listen(origin);
+  t.after(()=>origin.close());
+  const probe=http.createServer(),port=await listen(probe);
+  await new Promise(resolve=>probe.close(resolve));
+  const child=spawn(process.execPath,[require.resolve('../router.js')],{
+    env:{...process.env,PORT:String(port),DEST:String(dest),FAMILY_PUBLIC_DOMAIN:'test.invalid'}
+  });
+  t.after(()=>child.kill());
+  const url='http://127.0.0.1:'+port+'/v1/chat/completions';
+  for(let i=0;i<50;i++){
+    try{await fetch(url,{method:'POST',headers:{'x-case':'fast'}});break}
+    catch{await new Promise(resolve=>setTimeout(resolve,50))}
+  }
+  const send=async kind=>{
+    const res=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','x-case':kind},
+      body:JSON.stringify({stream:true})});
+    assert.equal(res.status,200);
+    return res.text();
+  };
+  for(const kind of ['unicode-error','unicode-eof']){
+    const body=await send(kind);
+    const events=body.trim().split(/\r?\n\r?\n/);
+    assert.equal(events.length,3);
+    assert.equal(JSON.parse(events[0].slice(6)).error.message,'上游拥挤');
+    assert.match(JSON.parse(events[1].slice(6)).choices[0].delta.content,/网关提示 503.*上游拥挤/);
+    assert.equal(events[2],'data: [DONE]');
+  }
+  for(const kind of ['bare-done','empty-delta','empty-eof']){
+    const body=await send(kind);
+    assert.match(body,/网关提示 504/,kind+' missing fallback notice: '+JSON.stringify(body));
+    assert.ok(body.endsWith('data: [DONE]\n\n'),kind+' missing DONE trailer');
+  }
+  for(const kind of ['content-ok','thinking-ok','tool-ok']){
+    const body=await send(kind);
+    assert.equal(body.includes('网关提示'),false,kind+' should not emit fallback notice: '+JSON.stringify(body));
+    assert.ok(body.endsWith('data: [DONE]\n\n'),kind+' missing DONE trailer');
+  }
 });
 
