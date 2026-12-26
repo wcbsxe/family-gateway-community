@@ -86,6 +86,17 @@ class RequestGuard:
             self.timer.reschedule(min(self.end, self.next_event))
         return True
 
+    def reset_round_deadline(self) -> bool:
+        """Reset wait budget for a continuation round without clearing seen or extending end."""
+        now = self.clock()
+        if now >= self.end or (self.timer is not None and self.timer.expired()):
+            return False
+        self.next_event = min(self.end, now + self.limits.first)
+        self.counts = (0, 0)
+        if self.timer is not None:
+            self.timer.reschedule(min(self.end, self.next_event))
+        return True
+
     def observe(self, events, usage) -> None:
         advanced = any(
             kind

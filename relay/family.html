@@ -23,6 +23,7 @@ footer{padding:18px 0 36px}.history{display:grid;grid-template-columns:repeat(4,
 .adminline{margin:12px 0}.adminline summary{cursor:pointer;font-weight:650;font-size:17px}
 .actions{display:flex;flex-wrap:wrap;gap:10px;margin:14px 0;align-items:center}
 .actions select,.actions input{min-width:0;max-width:100%;font:inherit;padding:8px;border-radius:10px;border:1px solid #cadad5}
+.actions label{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%}
 .actions button{background:#0a6958;color:white}.actions button:disabled{background:#7e938f}
 .pool{margin:12px 0;padding:12px;background:#f4f8f6;border-radius:12px}
 .groups{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:16px}
@@ -36,7 +37,7 @@ footer{padding:18px 0 36px}.history{display:grid;grid-template-columns:repeat(4,
 .health small{color:inherit}.attention{color:#a03420}
 .congestion{margin-bottom:16px;padding:13px 18px;background:#fff4e5;border:1px solid #f0c98a;border-radius:14px;color:#7a4306}
 .congestion small{color:inherit;display:block;margin-top:4px}
-.renew{margin-bottom:16px;background:white;border:1px solid #dce6e1;border-radius:16px;padding:14px 18px}
+.renew{margin-bottom:16px;background:white;border:1px solid #dce6e1;border-radius:16px;padding:14px 18px;min-width:0;max-width:100%;overflow-wrap:anywhere}
 .renew[open]{border-color:#087964}
 .renew summary{cursor:pointer;font-weight:650;font-size:15px}
 .renew p{margin-top:8px}
@@ -44,13 +45,17 @@ footer{padding:18px 0 36px}.history{display:grid;grid-template-columns:repeat(4,
 .renew .actions{margin:10px 0 0}
 .renew button[type=button]#cookieSubmit{background:#0a6958;color:white}
 .renew button:disabled{background:#7e938f;cursor:not-allowed}
+@media(max-width:680px){.renew{padding:14px}}
 .adminrenew{margin:12px 0 6px;padding:10px 14px;background:#f8fbfa}
 .adminrenew summary{font-size:14px}
 .adminrenew button.primary{background:#0a6958;color:white}
-.prefsgrid{display:grid;gap:10px;margin-top:10px}
-.prefsgrid label{display:flex;align-items:center;gap:8px;font-size:14px;flex-wrap:wrap}
-.prefsgrid select{font:inherit;padding:7px 10px;border-radius:10px;border:1px solid #cadad5;background:white;max-width:100%}
-.prefsgrid textarea{margin-top:4px}
+.prefsgrid{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;margin-top:10px;min-width:0}
+.prefsgrid>*{min-width:0;max-width:100%}
+.preffield{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;font-size:14px;min-width:0}
+.prefcheck{display:flex;align-items:flex-start;gap:8px;font-size:14px;min-width:0;max-width:100%}
+.prefcheck input{flex:0 0 auto;margin-top:4px}
+.prefsgrid select{font:inherit;padding:7px 10px;border-radius:10px;border:1px solid #cadad5;background:white;width:100%;min-width:0;max-width:100%;text-overflow:ellipsis}
+.prefsgrid textarea{margin-top:4px;min-width:0;max-width:100%}
 .prefsbox button.primary{background:#0a6958;color:white}
 </style>
 <script defer src="/family/family.js"></script></head>
@@ -75,22 +80,22 @@ footer{padding:18px 0 36px}.history{display:grid;grid-template-columns:repeat(4,
 <details id="prefsBox" class="renew prefsbox">
 <summary>请求偏好（静默重试与自定义提示词注入）</summary>
 <div class="prefsgrid">
-<label for="prefRetryMode"><b>静默重试</b>
+<label class="preffield" for="prefRetryMode"><b>静默重试</b>
 <select id="prefRetryMode">
 <option value="off">关闭（默认，不自动重试）</option>
-<option value="safe">稳妥（仅签名/建连失败最多 2 次，路由 404/断连 502 最多 1 次；不重试 503）</option>
-<option value="aggressive">强力（含 503 拥挤最多重试 2 次，退避约 10s / 20s）</option>
+<option value="safe">稳妥（建连/签名/断连重试，不含 503）</option>
+<option value="aggressive">强力（含 503 拥挤退避重试）</option>
 </select></label>
 <small id="prefRetryHint"></small>
-<label><input id="prefInjectEnabled" type="checkbox"> 启用自定义提示词注入</label>
+<label class="prefcheck"><input id="prefInjectEnabled" type="checkbox"> <span>启用自定义提示词注入</span></label>
 <small id="prefInjectHint"></small>
-<label for="prefInjectPos">注入位置
+<label class="preffield" for="prefInjectPos"><span>注入位置</span>
 <select id="prefInjectPos">
 <option value="user_tail">末条用户消息末尾（尽量保持前文不变，推荐）</option>
 <option value="system_suffix">系统提示词末尾</option>
 <option value="system_prefix">系统提示词开头</option>
 </select></label>
-<label><input id="prefInjectSkipNonStream" type="checkbox" checked> 跳过非流式后台请求（避免总结/变量插件误注入）</label>
+<label class="prefcheck"><input id="prefInjectSkipNonStream" type="checkbox" checked> <span>跳过非流式后台请求（避免总结/变量插件误注入）</span></label>
 <textarea id="prefInjectText" rows="5" maxlength="8000" autocomplete="off" spellcheck="false" placeholder="填写想自动追加的自定义提示词（上限 8000 字，仅本人可见、不写入日志或管理员页面；切后台会清空输入框，离开前请先保存）。会自动跳过探活、非聊天模型和严格 JSON 输出；末条用户末尾跳过工具回传轮，系统提示词位置在符合条件的工具轮继续生效。"></textarea>
 <small id="prefInjectCount">0 / 8000 字</small>
 <div class="actions">

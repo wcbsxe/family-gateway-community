@@ -559,6 +559,11 @@ class Buffer:
             text = "".join(self.plain)
         if not text.strip() and not valid_tool:
             if str(reason).upper() in ("2", "MAX_TOKENS"):
+                if thinking_only:
+                    raise DeliveryError(
+                        "模型在思考阶段已用尽输出长度上限（MAX_TOKENS），未生成正文。若为后台小任务或连通性测试，请调大最大输出 Token 或改用 3.8 Flash；若为长上下文对话，请降低思考档位或新开对话后重试。",
+                        "empty_output",
+                    )
                 raise DeliveryError(
                     "已达到输出长度上限，未获得正文或完整工具调用。请提高最大输出或降低思考强度。",
                     "empty_output",

@@ -988,3 +988,33 @@ def test_delivery_events_has_tools_tracks_client_tools_only(tmp_path):
                 assert row == (exp_mode, exp_has_tools), label
     finally:
         b.close()
+
+
+@pytest.mark.parametrize("mode", ["native", "buffer", "wrap"])
+@pytest.mark.parametrize("code", [2, "MAX_TOKENS"])
+def test_thinking_only_max_tokens_detailed_chinese_hint(mode, code):
+    parts = [CandidatePart(kind="thinking", text="reasoning consumed output cap")]
+    with pytest.raises(w.DeliveryError) as exc:
+        w.complete_parts(parts, code, mode)
+    assert exc.value.status_code == 502
+    assert "思考阶段" in exc.value.detail
+    assert "MAX_TOKENS" in exc.value.detail
+    assert "3.8 Flash" in exc.value.detail
+    assert "降低思考档位" in exc.value.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["native", "buffer", "wrap"])
+async def test_complete_events_thinking_only_max_tokens_hint(mode):
+    async def events():
+        yield "thinking", "reasoning only"
+        yield "finish_reason", 2
+
+    with pytest.raises(w.DeliveryError) as exc:
+        async for _ in w.complete_events(events(), mode):
+            pass
+    assert exc.value.status_code == 502
+    assert "思考阶段" in exc.value.detail
+    assert "MAX_TOKENS" in exc.value.detail
+    assert "3.8 Flash" in exc.value.detail
+    assert "降低思考档位" in exc.value.detail

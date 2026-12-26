@@ -1436,3 +1436,873 @@ async def test_ipc_go_wire_protocol_unary_errors(
         family_route.reset(t_r)
         usage.close()
         bindings.close()
+
+
+@pytest.mark.parametrize("path_kind", ["http_unary", "http_stream", "ipc_unary", "ipc_stream"])
+@pytest.mark.parametrize(
+    ("header_val", "body_bytes", "min_cd", "max_cd"),
+    [
+        ("1234", b"rate limited", 1200.0, 1240.0),
+        ("http_date_1234", b"rate limited", 1190.0, 1240.0),
+        ("not-a-date", b"rate limited", 1.0, 65.0),
+        ("-5", b"rate limited", 1.0, 65.0),
+        ("1234", b'{"error":{"code":429,"message":"Please retry in 15s"}}', 10.0, 20.0),
+    ],
+)
+@pytest.mark.asyncio
+async def test_retry_after_header_sets_real_cooldown_all_paths(
+    tmp_path: Path,
+    monkeypatch,
+    path_kind: str,
+    header_val: str,
+    body_bytes: bytes,
+    min_cd: float,
+    max_cd: float,
+):
+    import base64
+    import time as _time
+    from email.utils import formatdate
+
+    import httpx
+
+    from aistudio_api.application import api_service_gemini as api_gem
+
+    bindings, binding, route, rotator, transport, client = _make_family_transport_env(tmp_path, monkeypatch)
+    effective_hdr = (
+        formatdate(_time.time() + 1234, usegmt=True)
+        if header_val == "http_date_1234"
+        else header_val
+    )
+    resp_headers = {"retry-after": effective_hdr, "content-type": "application/json"}
+    is_stream = path_kind.endswith("_stream")
+
+    if path_kind.startswith("http_"):
+        class FakeHTTPClient:
+            def build_request(self, method, url, headers=None, content=None):
+                return httpx.Request(method, url, headers=headers, content=content)
+
+            async def send(self, _req, stream=False):
+                return httpx.Response(429, headers=resp_headers, content=body_bytes)
+
+            async def post(self, _url, headers=None, content=None):
+                return httpx.Response(429, headers=resp_headers, content=body_bytes)
+
+        async def _fake_get_client():
+            return FakeHTTPClient()
+
+        monkeypatch.setattr(transport, "_get_client", _fake_get_client)
+        monkeypatch.setattr(transport, "_resolve_ipc_process", lambda *_a, **_kw: None)
+    else:
+        b64 = base64.b64encode(body_bytes).decode("ascii")
+
+        class FakeIPC:
+            async def request(self, _method, _params, timeout=None):
+                return {
+                    "id": 1, "ok": False, "status": 429,
+                    "headers": resp_headers, "body": b64,
+                    "error": "unexpected EOF",
+                }
+
+            async def stream_request(self, _method, _params, timeout=None):
+                yield {"id": 1, "event": "response", "ok": True, "status": 429, "headers": resp_headers}
+                yield {"id": 1, "event": "chunk", "ok": True, "data": b64}
+                yield {"id": 1, "event": "done", "ok": True}
+
+        transport._use_ipc = True
+        transport._ipc_process = FakeIPC()
+        monkeypatch.setattr(transport, "_resolve_ipc_process", lambda *_a, **_kw: transport._ipc_process)
+
+    usage = Usage(bindings.db, binding.version)
+    t_r = family_route.set(route)
+    t_u = current_usage.set(usage)
+    try:
+        if is_stream:
+            resp = await api_gem.handle_gemini_generate_content(MODEL, _req(), client, stream=True)
+            chunks = []
+
+            async def send(msg):
+                if msg.get("type") == "http.response.body":
+                    chunks.append(msg.get("body", b""))
+
+            await resp.stream_response(send)
+            assert b"429" in b"".join(chunks)
+        else:
+            with pytest.raises(HTTPException) as exc_out:
+                await api_gem.handle_gemini_generate_content(MODEL, _req(), client, stream=False)
+            assert exc_out.value.status_code == 429
+        cd = rotator.get_account_stats("acc_one").get_cooldown_remaining(MODEL)
+        assert min_cd <= cd <= max_cd, f"{path_kind} hdr={header_val} got cd={cd}"
+    finally:
+        current_usage.reset(t_u)
+        family_route.reset(t_r)
+        usage.close()
+        bindings.close()
+
+
+def _install_429_transport(
+    monkeypatch,
+    transport,
+    path_kind: str,
+    resp_headers: dict[str, str],
+    body_bytes: bytes,
+    *,
+    interrupt: bool = False,
+) -> dict[str, int]:
+    import base64
+
+    import httpx
+
+    calls = {"count": 0}
+    if path_kind.startswith("http_"):
+        class FakeHTTPResponse:
+            status_code = 429
+            headers = httpx.Headers(resp_headers)
+
+            async def aiter_bytes(self):
+                if body_bytes:
+                    yield body_bytes
+                if interrupt:
+                    raise httpx.ReadError("simulated mid-body disconnect")
+
+            async def aclose(self):
+                return None
+
+        class FakeHTTPClient:
+            def build_request(self, method, url, headers=None, content=None):
+                return httpx.Request(method, url, headers=headers, content=content)
+
+            async def send(self, _req, stream=False):
+                calls["count"] += 1
+                if interrupt:
+                    return FakeHTTPResponse()
+                return httpx.Response(429, headers=resp_headers, content=body_bytes)
+
+            async def post(self, _url, headers=None, content=None):
+                calls["count"] += 1
+                return httpx.Response(429, headers=resp_headers, content=body_bytes)
+
+        async def _fake_get_client():
+            return FakeHTTPClient()
+
+        monkeypatch.setattr(transport, "_get_client", _fake_get_client)
+        monkeypatch.setattr(transport, "_resolve_ipc_process", lambda *_a, **_kw: None)
+    else:
+        b64 = base64.b64encode(body_bytes).decode("ascii")
+
+        class FakeIPC:
+            async def request(self, _method, _params, timeout=None):
+                calls["count"] += 1
+                return {
+                    "id": 1,
+                    "ok": False,
+                    "status": 429,
+                    "headers": resp_headers,
+                    "body": b64,
+                    "error": "unexpected EOF" if interrupt else "http 429",
+                }
+
+            async def stream_request(self, _method, _params, timeout=None):
+                calls["count"] += 1
+                yield {
+                    "id": 1,
+                    "event": "response",
+                    "ok": True,
+                    "status": 429,
+                    "headers": resp_headers,
+                }
+                if b64:
+                    yield {"id": 1, "event": "chunk", "ok": True, "data": b64}
+                if interrupt:
+                    yield {
+                        "id": 1,
+                        "event": "error",
+                        "ok": False,
+                        "status": 429,
+                        "error": "unexpected EOF",
+                    }
+                else:
+                    yield {"id": 1, "event": "done", "ok": True}
+
+        transport._use_ipc = True
+        transport._ipc_process = FakeIPC()
+        monkeypatch.setattr(
+            transport, "_resolve_ipc_process", lambda *_a, **_kw: transport._ipc_process
+        )
+    return calls
+
+
+async def _run_generation_expect_429(api_gem, client, is_stream: bool) -> str:
+    if is_stream:
+        resp = await api_gem.handle_gemini_generate_content(
+            MODEL, _req(), client, stream=True
+        )
+        chunks = []
+
+        async def send(msg):
+            if msg.get("type") == "http.response.body":
+                chunks.append(msg.get("body", b""))
+
+        await resp.stream_response(send)
+        raw_out = b"".join(chunks).decode("utf-8", errors="replace")
+        assert "429" in raw_out
+        assert '"code": 500' not in raw_out and '"code":500' not in raw_out
+        return raw_out
+    with pytest.raises(HTTPException) as exc_out:
+        await api_gem.handle_gemini_generate_content(
+            MODEL, _req(), client, stream=False
+        )
+    assert exc_out.value.status_code == 429
+    detail = exc_out.value.detail
+    if isinstance(detail, dict):
+        return str(detail.get("message") or "")
+    return str(detail)
+
+
+@pytest.mark.parametrize("path_kind", ["http_unary", "http_stream", "ipc_unary", "ipc_stream"])
+@pytest.mark.parametrize(
+    "header_val",
+    [
+        "999999999999",
+        "1e20",
+        "Sun, 06 Nov 1994 08:49:37 +9999999999999",
+        "Fri, 31 Dec 9999 23:59:59 GMT",
+        "12.5",
+        "+120",
+    ],
+)
+@pytest.mark.asyncio
+async def test_abnormal_retry_after_header_falls_back_safely_and_persists(
+    tmp_path: Path,
+    monkeypatch,
+    path_kind: str,
+    header_val: str,
+):
+    import json as _json
+    import time as _time
+
+    from aistudio_api.application import (
+        account_orchestrator,
+        api_service_gemini as api_gem,
+    )
+    from aistudio_api.application.account_rotator import AccountStats
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    bindings, binding, route, rotator, transport, client = _make_family_transport_env(
+        tmp_path, monkeypatch
+    )
+    calls = _install_429_transport(
+        monkeypatch,
+        transport,
+        path_kind,
+        {"retry-after": header_val, "content-type": "text/plain"},
+        b"rate limited",
+    )
+    usage = Usage(bindings.db, binding.version)
+    t_r = family_route.set(route)
+    t_u = current_usage.set(usage)
+    try:
+        msg = await _run_generation_expect_429(
+            api_gem, client, path_kind.endswith("_stream")
+        )
+        assert calls["count"] == 1
+        assert "每日" not in msg
+        daily_count = bindings.db.execute("SELECT count(*) FROM daily_limits").fetchone()[0]
+        assert daily_count == 0
+
+        stats = rotator.get_account_stats("acc_one")
+        cd = stats.get_cooldown_remaining(MODEL)
+        assert 1.0 <= cd <= 65.0
+
+        # JSON round-trip and cross-day reset must keep valid bounded state.
+        restored = AccountStats.from_dict(_json.loads(_json.dumps(stats.to_dict())))
+        restored.daily_date_la = "2020-01-01"
+        restored._check_date_reset("2099-01-01")
+        rotator._stats["acc_one"] = restored
+
+        if restored.get_cooldown_remaining(MODEL) > 0:
+            with pytest.raises(HTTPException) as blocked:
+                await account_orchestrator.ensure_active_account(0, model=MODEL)
+            assert blocked.value.status_code == 429
+            assert "当前额度受限" in str(blocked.value.detail)
+            assert "每日" not in str(blocked.value.detail)
+
+        for entry in restored.daily_models.values():
+            entry.cooldown_until = _time.time() - 1.0
+        assert restored.is_available(MODEL) is True
+    finally:
+        current_usage.reset(t_u)
+        family_route.reset(t_r)
+        usage.close()
+        bindings.close()
+
+
+@pytest.mark.parametrize(
+    "bad_until",
+    [
+        999999999999.0,
+        1e20,
+        "inf",
+        "nan",
+    ],
+)
+def test_corrupted_persisted_cooldown_and_quota_message_are_safe(bad_until):
+    import time as _time
+
+    from aistudio_api.application.account_orchestrator import quota_message
+    from aistudio_api.application.account_rotator import AccountRotator, AccountStats
+
+    raw_until = (
+        _time.time() + bad_until if isinstance(bad_until, float) else bad_until
+    )
+    stats = AccountStats.from_dict(
+        {
+            "account_id": "acc_bad",
+            "daily_models": {
+                MODEL: {
+                    "cooldown_until": raw_until,
+                    "last_limit_retry_after": raw_until,
+                    "last_limit_unit": "unknown",
+                }
+            },
+        }
+    )
+    assert stats.is_available(MODEL) is True
+    assert stats.get_cooldown_remaining(MODEL) == 0.0
+    metrics = AccountRotator.build_model_quota_metrics(
+        "Ultra", MODEL, stats.daily_models[MODEL]
+    )
+    assert metrics["cooldown_remaining"] == 0
+    assert metrics["cooldown_until"] is None
+
+    for wait in (999999999999.0, 1e20, float("inf"), float("nan")):
+        text = quota_message(MODEL, wait, "unknown", "unknown")
+        assert "请稍后重试" in text
+
+
+@pytest.mark.asyncio
+async def test_trusted_body_reset_wins_over_abnormal_retry_after_header(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from aistudio_api.application import api_service_gemini as api_gem
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    bindings, binding, route, rotator, transport, client = _make_family_transport_env(
+        tmp_path, monkeypatch
+    )
+    body_bytes = (
+        b"You've reached your usage limit for this model "
+        b"(resets in 8 hours, 56 minutes)."
+    )
+    calls = _install_429_transport(
+        monkeypatch,
+        transport,
+        "http_unary",
+        {"retry-after": "999999999999", "content-type": "text/plain"},
+        body_bytes,
+    )
+    usage = Usage(bindings.db, binding.version)
+    t_r = family_route.set(route)
+    t_u = current_usage.set(usage)
+    try:
+        msg = await _run_generation_expect_429(api_gem, client, is_stream=False)
+        assert calls["count"] == 1
+        assert "每日" in msg
+        cd = rotator.get_account_stats("acc_one").get_cooldown_remaining(MODEL)
+        assert 32140.0 <= cd <= 32170.0
+        daily_count = bindings.db.execute("SELECT count(*) FROM daily_limits").fetchone()[0]
+        assert daily_count == 1
+    finally:
+        current_usage.reset(t_u)
+        family_route.reset(t_r)
+        usage.close()
+        bindings.close()
+
+
+@pytest.mark.parametrize("path_kind", ["http_unary", "http_stream", "ipc_unary", "ipc_stream"])
+@pytest.mark.parametrize("interrupt", [False, True])
+@pytest.mark.parametrize(
+    ("body_bytes", "expect_daily"),
+    [
+        (b"Too many requests per minute", False),
+        (b"rate limited", False),
+        (b"", False),
+        (b"Daily request limit exceeded", True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_retry_after_3600_separates_wait_from_daily_quota(
+    tmp_path: Path,
+    monkeypatch,
+    path_kind: str,
+    interrupt: bool,
+    body_bytes: bytes,
+    expect_daily: bool,
+):
+    import time as _time
+
+    from aistudio_api.application import api_service_gemini as api_gem
+    from aistudio_api.family.quota_pools import QuotaPools
+    from aistudio_api.family.quota_status import quota_status
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    bindings, binding, route, rotator, transport, client = _make_family_transport_env(
+        tmp_path, monkeypatch
+    )
+    calls = _install_429_transport(
+        monkeypatch,
+        transport,
+        path_kind,
+        {"retry-after": "3600", "content-type": "text/plain"},
+        body_bytes,
+        interrupt=interrupt,
+    )
+    usage = Usage(bindings.db, binding.version)
+    t_r = family_route.set(route)
+    t_u = current_usage.set(usage)
+    try:
+        msg = await _run_generation_expect_429(
+            api_gem, client, path_kind.endswith("_stream")
+        )
+        assert calls["count"] == 1
+        cd = rotator.get_account_stats("acc_one").get_cooldown_remaining(MODEL)
+        assert 3550.0 <= cd <= 3605.0, f"{path_kind} interrupt={interrupt} body={body_bytes!r} cd={cd}"
+
+        daily_count = bindings.db.execute("SELECT count(*) FROM daily_limits").fetchone()[0]
+        assert daily_count == (1 if expect_daily else 0)
+        if expect_daily:
+            assert "每日" in msg
+        else:
+            assert "每日" not in msg
+
+        stats = rotator.get_account_stats("acc_one")
+        daily_snapshot = {
+            "acc_one": {k: v.to_dict() for k, v in stats.daily_models.items()}
+        }
+        bindings.db.execute("BEGIN")
+        try:
+            qs = quota_status(
+                bindings.db,
+                QuotaPools.load(),
+                2,
+                [MODEL],
+                int(_time.time() * 1000),
+                {"acc_one": "Ultra"},
+                daily_snapshot,
+            )
+        finally:
+            bindings.db.execute("ROLLBACK")
+        pool_info = next(iter(qs["pools"].values()))
+        if expect_daily:
+            assert pool_info["daily_cooldown"] is not None
+        else:
+            assert pool_info["daily_cooldown"] is None
+    finally:
+        current_usage.reset(t_u)
+        family_route.reset(t_r)
+        usage.close()
+        bindings.close()
+
+
+def _make_gemini_details_429_body(
+    *,
+    metric: str,
+    period: str | None,
+    description: str,
+    reset_ts: int | None,
+    sparse: bool = False,
+) -> bytes:
+    import json as _json
+
+    icb: list[object] = [f"models/{MODEL}", description, None, metric]
+    if period is not None:
+        icb.append(period)
+    if sparse:
+        payload: list[object] = [{29: [{1: [icb]}]}]
+        if reset_ts is not None:
+            payload[0][33] = [reset_ts, 0]  # type: ignore[index]
+    else:
+        payload_fields: list[object] = [None] * 40
+        payload_fields[28] = [[icb]]
+        if reset_ts is not None:
+            payload_fields[32] = [reset_ts, 0]
+        payload = payload_fields
+    return _json.dumps(
+        [
+            8,
+            "Quota exceeded.",
+            [
+                [
+                    "type.googleapis.com/google.internal.alkali.applications.makersuite.v1.GeminiApiErrorDetails",
+                    payload,
+                ]
+            ],
+        ]
+    ).encode("utf-8")
+
+
+async def _assert_429_period_and_reload(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    path_kind: str,
+    interrupt: bool,
+    headers: dict[str, str],
+    body_bytes: bytes,
+    min_cd: float,
+    max_cd: float,
+    expect_daily: bool,
+    expect_minute_msg: bool = False,
+) -> None:
+    import json as _json
+    import time as _time
+
+    from aistudio_api.application import (
+        account_orchestrator,
+        api_service_gemini as api_gem,
+    )
+    from aistudio_api.application.account_rotator import AccountStats
+    from aistudio_api.family.quota_pools import QuotaPools
+    from aistudio_api.family.quota_status import quota_status
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    bindings, binding, route, rotator, transport, client = _make_family_transport_env(
+        tmp_path, monkeypatch
+    )
+    calls = _install_429_transport(
+        monkeypatch,
+        transport,
+        path_kind,
+        headers,
+        body_bytes,
+        interrupt=interrupt,
+    )
+    usage = Usage(bindings.db, binding.version)
+    t_r = family_route.set(route)
+    t_u = current_usage.set(usage)
+    try:
+        msg = await _run_generation_expect_429(
+            api_gem, client, path_kind.endswith("_stream")
+        )
+        assert calls["count"] == 1
+        stats = rotator.get_account_stats("acc_one")
+        cd = stats.get_cooldown_remaining(MODEL)
+        assert min_cd <= cd <= max_cd, f"{path_kind} interrupt={interrupt} cd={cd}"
+
+        daily_count = bindings.db.execute("SELECT count(*) FROM daily_limits").fetchone()[0]
+        assert daily_count == (1 if expect_daily else 0)
+        if expect_daily:
+            assert "每日" in msg
+        else:
+            assert "每日" not in msg
+            if expect_minute_msg:
+                assert "短时间内请求过多" in msg
+
+        # Verify persisted JSON reload and subsequent blocked message.
+        restored = AccountStats.from_dict(_json.loads(_json.dumps(stats.to_dict())))
+        rotator._stats["acc_one"] = restored
+        with pytest.raises(HTTPException) as blocked:
+            await account_orchestrator.ensure_active_account(0, model=MODEL)
+        assert blocked.value.status_code == 429
+        reloaded_msg = str(blocked.value.detail)
+        if expect_daily:
+            assert "每日" in reloaded_msg
+        else:
+            assert "每日" not in reloaded_msg
+            if expect_minute_msg:
+                assert "短时间内请求过多" in reloaded_msg
+
+        daily_snapshot = {
+            "acc_one": {k: v.to_dict() for k, v in restored.daily_models.items()}
+        }
+        bindings.db.execute("BEGIN")
+        try:
+            qs = quota_status(
+                bindings.db,
+                QuotaPools.load(),
+                2,
+                [MODEL],
+                int(_time.time() * 1000),
+                {"acc_one": "Ultra"},
+                daily_snapshot,
+            )
+        finally:
+            bindings.db.execute("ROLLBACK")
+        pool_info = next(iter(qs["pools"].values()))
+        if expect_daily:
+            assert pool_info["daily_cooldown"] is not None
+        else:
+            assert pool_info["daily_cooldown"] is None
+
+        for entry in restored.daily_models.values():
+            entry.cooldown_until = _time.time() - 1.0
+        assert restored.is_available(MODEL) is True
+    finally:
+        current_usage.reset(t_u)
+        family_route.reset(t_r)
+        usage.close()
+        bindings.close()
+
+
+@pytest.mark.parametrize("path_kind", ["http_unary", "http_stream", "ipc_unary", "ipc_stream"])
+@pytest.mark.parametrize("interrupt", [False, True])
+@pytest.mark.asyncio
+async def test_minute_usage_limit_text_beats_legacy_daily_and_3600_header(
+    tmp_path: Path,
+    monkeypatch,
+    path_kind: str,
+    interrupt: bool,
+):
+    await _assert_429_period_and_reload(
+        tmp_path,
+        monkeypatch,
+        path_kind=path_kind,
+        interrupt=interrupt,
+        headers={"retry-after": "3600", "content-type": "text/plain"},
+        body_bytes=b"Requests per minute usage limit exceeded (resets in 2 minutes).",
+        min_cd=115.0,
+        max_cd=125.0,
+        expect_daily=False,
+        expect_minute_msg=True,
+    )
+
+
+@pytest.mark.parametrize("path_kind", ["http_unary", "http_stream", "ipc_unary", "ipc_stream"])
+@pytest.mark.parametrize("interrupt", [False, True])
+@pytest.mark.asyncio
+async def test_gemini_details_per_minute_with_reset_timestamp_stays_minute(
+    tmp_path: Path,
+    monkeypatch,
+    path_kind: str,
+    interrupt: bool,
+):
+    import time as _time
+
+    body = _make_gemini_details_429_body(
+        metric="generativelanguage.googleapis.com/generate_requests_per_model_per_user",
+        period="PerMinute",
+        description="",
+        reset_ts=int(_time.time()) + 3600,
+    )
+    await _assert_429_period_and_reload(
+        tmp_path,
+        monkeypatch,
+        path_kind=path_kind,
+        interrupt=interrupt,
+        headers={"content-type": "application/json"},
+        body_bytes=body,
+        min_cd=3550.0,
+        max_cd=3605.0,
+        expect_daily=False,
+        expect_minute_msg=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_gemini_details_period_controls(tmp_path: Path, monkeypatch):
+    import time as _time
+
+    from aistudio_api.domain.errors import parse_quota_error_info
+
+    # PerMinute + 90s Field 33 timestamp -> minute, 0 daily_limits.
+    body_min_90 = _make_gemini_details_429_body(
+        metric="generativelanguage.googleapis.com/generate_requests_per_model_per_user",
+        period="PerMinute",
+        description="",
+        reset_ts=int(_time.time()) + 90,
+    )
+    info_90 = parse_quota_error_info("Quota exceeded.", body_min_90.decode("utf-8"))
+    assert info_90.unit == "minute"
+    assert info_90.is_daily is False
+    await _assert_429_period_and_reload(
+        tmp_path / "min90",
+        monkeypatch,
+        path_kind="ipc_unary",
+        interrupt=False,
+        headers={"content-type": "application/json"},
+        body_bytes=body_min_90,
+        min_cd=85.0,
+        max_cd=95.0,
+        expect_daily=False,
+        expect_minute_msg=True,
+    )
+
+    # PerMinute without Field 33 -> minute, 0 daily_limits.
+    body_min_no_ts = _make_gemini_details_429_body(
+        metric="generativelanguage.googleapis.com/generate_requests_per_model_per_user",
+        period="PerMinute",
+        description="",
+        reset_ts=None,
+    )
+    info_no_ts = parse_quota_error_info(
+        "Quota exceeded.", body_min_no_ts.decode("utf-8")
+    )
+    assert info_no_ts.unit == "minute"
+    assert info_no_ts.is_daily is False
+    await _assert_429_period_and_reload(
+        tmp_path / "min_nots",
+        monkeypatch,
+        path_kind="ipc_unary",
+        interrupt=False,
+        headers={"content-type": "application/json"},
+        body_bytes=body_min_no_ts,
+        min_cd=1.0,
+        max_cd=65.0,
+        expect_daily=False,
+        expect_minute_msg=True,
+    )
+
+    # Control: PerDay + Field 33 (+3600s) -> daily, 1 daily_limits.
+    body_day = _make_gemini_details_429_body(
+        metric="generativelanguage.googleapis.com/generate_requests_per_model_per_user",
+        period="PerDay",
+        description="",
+        reset_ts=int(_time.time()) + 3600,
+    )
+    await _assert_429_period_and_reload(
+        tmp_path / "day3600",
+        monkeypatch,
+        path_kind="ipc_unary",
+        interrupt=False,
+        headers={"content-type": "application/json"},
+        body_bytes=body_day,
+        min_cd=3550.0,
+        max_cd=3605.0,
+        expect_daily=True,
+    )
+
+    # Control: sparse GeminiApiErrorDetails without period -> daily, 1 daily_limits.
+    body_sparse = _make_gemini_details_429_body(
+        metric="generativelanguage.googleapis.com/generate_requests_per_model_per_user",
+        period=None,
+        description="",
+        reset_ts=int(_time.time()) + 1200,
+        sparse=True,
+    )
+    await _assert_429_period_and_reload(
+        tmp_path / "sparse",
+        monkeypatch,
+        path_kind="ipc_unary",
+        interrupt=False,
+        headers={"content-type": "application/json"},
+        body_bytes=body_sparse,
+        min_cd=1190.0,
+        max_cd=1205.0,
+        expect_daily=True,
+    )
+
+    # Control: 8h 56m usage limit reset message -> daily, 1 daily_limits.
+    await _assert_429_period_and_reload(
+        tmp_path / "usage8h56m",
+        monkeypatch,
+        path_kind="ipc_unary",
+        interrupt=False,
+        headers={"content-type": "text/plain"},
+        body_bytes=(
+            b"You've reached your usage limit for this model "
+            b"(resets in 8 hours, 56 minutes)."
+        ),
+        min_cd=32140.0,
+        max_cd=32170.0,
+        expect_daily=True,
+    )
+
+
+@pytest.mark.parametrize("path_kind", ["http_unary", "http_stream", "ipc_unary", "ipc_stream"])
+@pytest.mark.parametrize("interrupt", [False, True])
+@pytest.mark.parametrize(
+    "body_bytes",
+    [
+        b"Rate limited. Try again in 1 hour.",
+        b"Rate limited. Please retry in 3600s.",
+    ],
+)
+@pytest.mark.asyncio
+async def test_wait_only_hour_and_seconds_messages_stay_non_daily(
+    tmp_path: Path,
+    monkeypatch,
+    path_kind: str,
+    interrupt: bool,
+    body_bytes: bytes,
+):
+    await _assert_429_period_and_reload(
+        tmp_path,
+        monkeypatch,
+        path_kind=path_kind,
+        interrupt=interrupt,
+        headers={"content-type": "text/plain"},
+        body_bytes=body_bytes,
+        min_cd=3550.0,
+        max_cd=3605.0,
+        expect_daily=False,
+    )
+
+
+@pytest.mark.parametrize("path_kind", ["http_unary", "http_stream", "ipc_unary", "ipc_stream"])
+@pytest.mark.parametrize("interrupt", [False, True])
+@pytest.mark.parametrize(
+    ("body_retry_delay", "header_val", "min_cd", "max_cd"),
+    [
+        ("15s", "3600", 10.0, 20.0),
+        ("999999999999s", "1234", 1200.0, 1240.0),
+        ("700000s", "1234", 1200.0, 1240.0),
+        ("999999999999s", "999999999999", 1.0, 65.0),
+    ],
+)
+@pytest.mark.asyncio
+async def test_invalid_body_retry_delay_falls_back_to_valid_retry_after_header(
+    tmp_path: Path,
+    monkeypatch,
+    path_kind: str,
+    interrupt: bool,
+    body_retry_delay: str,
+    header_val: str,
+    min_cd: float,
+    max_cd: float,
+):
+    import json as _json
+
+    body_bytes = _json.dumps(
+        {
+            "error": {
+                "message": "rate limited",
+                "details": [{"retryDelay": body_retry_delay}],
+            }
+        }
+    ).encode("utf-8")
+    await _assert_429_period_and_reload(
+        tmp_path,
+        monkeypatch,
+        path_kind=path_kind,
+        interrupt=interrupt,
+        headers={"retry-after": header_val, "content-type": "application/json"},
+        body_bytes=body_bytes,
+        min_cd=min_cd,
+        max_cd=max_cd,
+        expect_daily=False,
+    )
+
+
+def test_resolve_is_daily_quota_respects_minute_marker():
+    from aistudio_api.application.error_classifier import (
+        is_daily_quota_message,
+        resolve_is_daily_quota,
+    )
+    from aistudio_api.domain.errors import QuotaErrorInfo
+
+    msg = "Requests per minute usage limit exceeded (resets in 2 minutes)."
+    assert is_daily_quota_message(msg) is False
+    assert (
+        resolve_is_daily_quota(
+            QuotaErrorInfo(unit="minute", is_daily=False, retry_after_seconds=120.0),
+            "usage limit resets in 2 minutes",
+        )
+        is False
+    )
+    assert (
+        resolve_is_daily_quota(
+            QuotaErrorInfo(unit="day", is_daily=True, retry_after_seconds=3600.0),
+            "rate limited",
+        )
+        is True
+    )

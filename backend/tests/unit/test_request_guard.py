@@ -358,3 +358,80 @@ async def test_nonstream_handle_survives_old_deadline_after_retry_reset(monkeypa
         current_usage.reset(token)
     assert result == "ok"
     assert observed["seen"] is False
+
+
+@pytest.mark.asyncio
+async def test_reset_round_deadline_extends_idle_to_first_without_clearing_seen_or_total():
+    guard = RequestGuard(Limits(0.35, 0.10, 0.55), stream=True, buffered=False)
+    orig_end = guard.end
+    guard.observe([("thinking", "round1")], None)
+    assert guard.seen is True
+    async with guard.watch():
+        await asyncio.sleep(0.05)
+        assert guard.reset_round_deadline() is True
+        assert guard.seen is True
+        assert guard.end == orig_end
+        assert guard.counts == (0, 0)
+        await asyncio.sleep(0.16)  # Past 0.10s idle, inside 0.35s reset first deadline
+
+    # Still enforces original total deadline after round reset
+    guard_total = RequestGuard(Limits(0.80, 0.10, 0.22), stream=True, buffered=False)
+    guard_total.observe([("thinking", "round1")], None)
+    orig_total = guard_total.end
+    with pytest.raises(HTTPException) as exc_total:
+        async with guard_total.watch():
+            await asyncio.sleep(0.05)
+            assert guard_total.reset_round_deadline() is True
+            assert guard_total.end == orig_total
+            assert guard_total.seen is True
+            await asyncio.sleep(0.25)
+    assert exc_total.value.status_code == 504
+    assert "总时长" in exc_total.value.detail
+
+
+@pytest.mark.asyncio
+async def test_streaming_continuation_resets_guard_round_deadline():
+    import json
+
+    from aistudio_api.infrastructure.gateway.client import PreparedRequest
+    from aistudio_api.infrastructure.gateway.streaming import StreamingGateway
+
+    sent = 0
+
+    class TwoRoundSession:
+        async def send_streaming_request(self, **_kwargs):
+            nonlocal sent
+            sent += 1
+            if sent == 1:
+                yield ("status", 200)
+                chunk = [
+                    [[[[[None, "part1"]], "model"], 22, None, None, None, None, None, None, "cont-1"]],
+                    None,
+                    [100, 10, 110],
+                ]
+                yield ("chunk", (")]}'\n[[" + json.dumps(chunk) + "]]").encode("utf-8"))
+                return
+            await asyncio.sleep(0.24)  # Longer than idle=0.14s, shorter than first=0.55s
+            yield ("status", 200)
+            chunk = [
+                [[[[[None, "part2"]], "model"], 1]],
+                None,
+                [100, 20, 120],
+            ]
+            yield ("chunk", (")]}'\n[[" + json.dumps(chunk) + "]]").encode("utf-8"))
+
+    guard = RequestGuard(Limits(0.55, 0.14, 1.2), stream=True, buffered=False)
+    prep = PreparedRequest(
+        url="https://example.invalid/GenerateContent",
+        headers={},
+        body=json.dumps(["models/gemini-4-carbon", [], None, [None, None, None, 32768]]),
+        model="gemini-4-carbon",
+        max_tokens=65536,
+    )
+    gw = StreamingGateway(session=TwoRoundSession())
+    events = []
+    async with guard.watch():
+        async for ev in gw.stream_chat(request=prep, model="gemini-4-carbon"):
+            events.append(ev)
+    assert sent == 2
+    assert any(k == "body" and v == "part2" for k, v in events)

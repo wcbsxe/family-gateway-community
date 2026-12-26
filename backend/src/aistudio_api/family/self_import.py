@@ -693,7 +693,7 @@ async def _renew_bound_account(
             if _is_generation_current() and rotator is not None:
                 from aistudio_api.application.error_classifier import (
                     clean_upstream_error_message,
-                    is_daily_quota_message,
+                    resolve_is_daily_quota,
                 )
                 from aistudio_api.domain.errors import parse_quota_error_info
 
@@ -701,9 +701,7 @@ async def _renew_bound_account(
                 quota_info = exc.quota_info or parse_quota_error_info(
                     upstream_detail, str(exc)
                 )
-                is_daily_msg = quota_info.is_daily or is_daily_quota_message(
-                    upstream_detail
-                )
+                is_daily_msg = resolve_is_daily_quota(quota_info, upstream_detail)
                 record_rl = getattr(rotator, "record_rate_limited", None)
                 if callable(record_rl):
                     record_rl(

@@ -447,4 +447,18 @@ test('成员偏好页切号清空全部控件、读取失败禁用保存并支�
   assert.match(html,/id="prefReload"/);
   assert.match(html,/id="prefSave"[^>]*disabled/);
   assert.match(html,/id="prefClearInject"[^>]*disabled/);
+  assert.match(html,/\.prefsgrid\{[^}]*grid-template-columns:minmax\(0,1fr\)/);
+  assert.match(html,/\.prefsgrid select\{[^}]*min-width:0[^}]*max-width:100%/);
+  const renewRuleIdx=html.indexOf('.renew{');
+  const renewMediaIdx=html.indexOf('@media(max-width:680px){.renew{padding:14px}}');
+  const adminRenewIdx=html.indexOf('.adminrenew{');
+  assert.ok(renewRuleIdx>=0&&renewMediaIdx>renewRuleIdx&&adminRenewIdx>renewMediaIdx,'mobile .renew padding rule must follow .renew and precede .adminrenew');
+  nodes.prefRetryMode.value='aggressive';
+  ctx.updatePrefsHints();
+  assert.match(nodes.prefRetryHint.textContent,/503 最多额外 2 次，约等 10 秒、20 秒/);
+  assert.match(nodes.prefRetryHint.textContent,/成倍增加无回执额度消耗/);
+  nodes.prefRetryMode.value='safe';
+  ctx.updatePrefsHints();
+  assert.match(nodes.prefRetryHint.textContent,/最多 2 次/);
+  assert.match(nodes.prefRetryHint.textContent,/最多 1 次/);
 });

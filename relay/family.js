@@ -93,10 +93,10 @@ function updatePrefsHints(){
       hintEl.textContent='管理员当前已关闭本组静默重试总开关，保存后待管理员重新开启才会生效。';
     }else if(mode==='aggressive'){
       hintEl.className='warn';
-      hintEl.textContent='提示：503 重试无法确认上游此前是否已计费，大上下文开启可能成倍增加无回执额度消耗；仅在未收到任何思考或正文前生效。';
+      hintEl.textContent='提示：503 最多额外 2 次，约等 10 秒、20 秒；503 重试无法确认上游此前是否已计费，大上下文开启可能成倍增加无回执额度消耗；仅在未收到任何思考或正文前生效。';
     }else if(mode==='safe'){
       hintEl.className='';
-      hintEl.textContent='仅在未收到任何思考或正文前重试签名/建连失败与短暂 404/502，不重试 503。';
+      hintEl.textContent='仅在未收到任何思考或正文前重试签名/建连失败（最多 2 次）与短暂 404/502（最多 1 次），不重试 503。';
     }else{
       hintEl.className='';
       hintEl.textContent='遇错立即返回前端，不做额外静默重试（不影响凭据自动轮换恢复）。';
