@@ -279,3 +279,82 @@ async def test_handle_gemini_passes_buffered_flag_for_complete_modes(
     assert captured["guard"].stream is True
     assert captured["guard"].buffered is expected_buffered
     assert captured["mode"] == expected_mode
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.asyncio
+async def test_retry_resets_active_watch_timer_without_faking_seen(stream):
+    guard = RequestGuard(Limits(0.20, 1.0, 0.80), stream=stream, buffered=False)
+    async with guard.watch():
+        await asyncio.sleep(0.08)
+        assert guard.extend_for_backoff(0.08) is True
+        assert guard.seen is False
+        await asyncio.sleep(0.14)  # Past original 0.20s first deadline
+        assert guard.reset_first_deadline() is True
+        assert guard.seen is False
+        await asyncio.sleep(0.10)  # Still alive inside refreshed first deadline & total end
+    assert guard.seen is False
+
+    # Same watch enforces refreshed first deadline when exceeded
+    guard_first = RequestGuard(Limits(0.18, 1.0, 1.0), stream=stream, buffered=False)
+    with pytest.raises(HTTPException) as exc_first:
+        async with guard_first.watch():
+            await asyncio.sleep(0.08)
+            assert guard_first.reset_first_deadline() is True
+            assert guard_first.seen is False
+            await asyncio.sleep(0.28)
+    assert exc_first.value.status_code == 504
+    assert "有效响应" in exc_first.value.detail
+
+    # Same watch still enforces original total end deadline
+    guard_total = RequestGuard(Limits(0.8, 1.0, 0.22), stream=stream, buffered=False)
+    orig_end = guard_total.end
+    with pytest.raises(HTTPException) as exc_total:
+        async with guard_total.watch():
+            await asyncio.sleep(0.08)
+            assert guard_total.reset_first_deadline() is True
+            assert guard_total.end == orig_end
+            assert guard_total.seen is False
+            await asyncio.sleep(0.24)
+    assert exc_total.value.status_code == 504
+    assert "总时长" in exc_total.value.detail
+
+
+@pytest.mark.asyncio
+async def test_guarded_stream_survives_old_deadline_after_retry_reset():
+    guard = RequestGuard(Limits(0.20, 1.0, 1.0), stream=True, buffered=False)
+
+    async def source():
+        await asyncio.sleep(0.08)
+        assert guard.reset_first_deadline() is True
+        await asyncio.sleep(0.15)  # Past original 0.20s deadline, inside refreshed ~0.28s
+        yield "data: ok\n\n"
+
+    chunks = [chunk async for chunk in api._guarded_stream(source(), guard)]
+    assert chunks == ["data: ok\n\n"]
+    assert guard.seen is False
+
+
+@pytest.mark.asyncio
+async def test_nonstream_handle_survives_old_deadline_after_retry_reset(monkeypatch):
+    monkeypatch.setattr(api, "limits_for", lambda _: Limits(0.20, 1.0, 1.0))
+    observed = {}
+
+    async def fake_generate(*_args):
+        g = current_guard.get()
+        await asyncio.sleep(0.08)
+        assert g is not None and g.reset_first_deadline() is True
+        await asyncio.sleep(0.15)  # Past original 0.20s deadline, inside refreshed ~0.28s
+        observed["seen"] = g.seen
+        return "ok"
+
+    monkeypatch.setattr(api, "_do_generate_content", fake_generate)
+    token = current_usage.set(SimpleNamespace(start=lambda *_: None))
+    try:
+        result = await api.handle_gemini_generate_content(
+            "gemini-4-neon", request(), None, stream=False
+        )
+    finally:
+        current_usage.reset(token)
+    assert result == "ok"
+    assert observed["seen"] is False

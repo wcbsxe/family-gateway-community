@@ -8,13 +8,20 @@ import sqlite3
 import time
 from dataclasses import asdict
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from aistudio_api.family.admin import health, ready
 from aistudio_api.family.bindings import Unavailable
 from aistudio_api.family.identity import member_id
+from aistudio_api.family.prefs import (
+    MAX_INJECT_TEXT_CHARS,
+    member_prefs_payload,
+    set_group_prefs,
+    set_member_prefs,
+)
 from aistudio_api.family.self_import import (
     MAX_COOKIES_TEXT_CHARS,
     RENEW_TOTAL_BUDGET_SECONDS,
@@ -33,6 +40,21 @@ router = APIRouter(include_in_schema=False)
 class SelfCookies(BaseModel):
     cookies: str = Field(..., min_length=1, max_length=MAX_COOKIES_TEXT_CHARS)
     budget_ms: int | None = Field(default=None, ge=500, le=30000)
+
+
+class MemberPrefsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    retry_mode: Literal["off", "safe", "aggressive"]
+    inject_enabled: bool
+    inject_position: Literal["user_tail", "system_suffix", "system_prefix"]
+    inject_text: str = Field(default="", max_length=MAX_INJECT_TEXT_CHARS)
+    inject_skip_non_stream: bool = True
+
+
+class GroupPrefsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    retry_enabled: bool
+    inject_enabled: bool
 
 
 def _bridge(request: Request) -> bytes:
@@ -63,6 +85,34 @@ async def overview(request: Request, response: Response):
         row.pop("member")
         row["account"] = _alias(key, row["account"])
     return data
+
+
+@router.post("/api/family/control/prefs")
+async def admin_update_group_prefs(
+    payload: GroupPrefsInput, request: Request, response: Response
+):
+    _bridge(request)
+    family = getattr(request.app.state, "family", None)
+    if not family:
+        raise HTTPException(404, "接口不可用")
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        gp = set_group_prefs(
+            family.bindings.db,
+            retry_enabled=payload.retry_enabled,
+            inject_enabled=payload.inject_enabled,
+        )
+        return {
+            "ok": True,
+            "group_prefs": {
+                "retry_enabled": gp.retry_enabled,
+                "inject_enabled": gp.inject_enabled,
+            },
+        }
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except (sqlite3.Error, OSError) as exc:
+        raise HTTPException(503, "偏好配置暂不可用") from exc
 
 
 @router.post("/api/family/control/{slot}")
@@ -193,3 +243,56 @@ async def renew_my_cookies(
         raise HTTPException(exc.status, exc.message) from exc
     except (sqlite3.Error, OSError) as exc:
         raise HTTPException(503, "账号存储暂不可用，请稍后重试") from exc
+
+
+@router.get("/api/family/me/prefs")
+async def get_my_prefs(request: Request, response: Response):
+    family = getattr(request.app.state, "family", None)
+    if (
+        not family
+        or not request.client
+        or request.client.host not in {"127.0.0.1", "::1"}
+    ):
+        raise HTTPException(404, "接口不可用")
+    member = member_id(request, family.key)
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        with family.bindings.acquire(member):
+            return member_prefs_payload(family.bindings.db, member)
+    except Unavailable as exc:
+        raise HTTPException(403, "成员未绑定或线路已暂停") from exc
+    except (sqlite3.Error, OSError) as exc:
+        raise HTTPException(503, "偏好配置暂不可用") from exc
+
+
+@router.post("/api/family/me/prefs")
+async def update_my_prefs(
+    payload: MemberPrefsInput, request: Request, response: Response
+):
+    family = getattr(request.app.state, "family", None)
+    if (
+        not family
+        or not request.client
+        or request.client.host not in {"127.0.0.1", "::1"}
+    ):
+        raise HTTPException(404, "接口不可用")
+    member = member_id(request, family.key)
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        with family.bindings.acquire(member):
+            set_member_prefs(
+                family.bindings.db,
+                member,
+                retry_mode=payload.retry_mode,
+                inject_enabled=payload.inject_enabled,
+                inject_position=payload.inject_position,
+                inject_text=payload.inject_text,
+                inject_skip_non_stream=payload.inject_skip_non_stream,
+            )
+            return member_prefs_payload(family.bindings.db, member)
+    except Unavailable as exc:
+        raise HTTPException(403, "成员未绑定或线路已暂停") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except (sqlite3.Error, OSError) as exc:
+        raise HTTPException(503, "偏好配置暂不可用") from exc

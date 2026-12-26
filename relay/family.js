@@ -44,6 +44,133 @@ function meter(card,title,left,max){
   bar.style.width=percent+'%';
 }
 const groupName=g=>g==='family02'?'二号家庭组':'一号家庭组';
+const retryLabels={off:'关闭',safe:'稳妥',aggressive:'强力（含503）'};
+const posLabels={user_tail:'末条用户末尾',system_suffix:'系统词末尾',system_prefix:'系统词开头'};
+let currentGroupPrefs={retry_enabled:true,inject_enabled:true};
+let prefsState='idle',prefsLoaded=false,prefsSeq=0,prefsEditSeq=0,prefsGetController=null,prefsPostController=null;
+function syncPrefsUi(){
+  const controlsLocked=prefsState!=='ready'&&prefsState!=='saving';
+  for(const id of ['prefRetryMode','prefInjectEnabled','prefInjectPos','prefInjectSkipNonStream','prefInjectText']){
+    const node=el(id);
+    if(node)node.disabled=controlsLocked;
+  }
+  const canSubmit=prefsLoaded&&prefsState==='ready';
+  if(el('prefSave'))el('prefSave').disabled=!canSubmit;
+  if(el('prefClearInject'))el('prefClearInject').disabled=!canSubmit;
+  const reloadBtn=el('prefReload');
+  if(reloadBtn){
+    reloadBtn.hidden=prefsState!=='error';
+    reloadBtn.disabled=prefsState!=='error';
+  }
+}
+function resetMemberPrefs(){
+  prefsSeq++;
+  prefsEditSeq++;
+  prefsGetController?.abort();
+  prefsGetController=null;
+  prefsPostController?.abort();
+  prefsPostController=null;
+  prefsLoaded=false;
+  prefsState='idle';
+  currentGroupPrefs={retry_enabled:true,inject_enabled:true};
+  if(el('prefRetryMode'))el('prefRetryMode').value='off';
+  if(el('prefInjectEnabled'))el('prefInjectEnabled').checked=false;
+  if(el('prefInjectPos'))el('prefInjectPos').value='user_tail';
+  if(el('prefInjectSkipNonStream'))el('prefInjectSkipNonStream').checked=true;
+  if(el('prefInjectText'))el('prefInjectText').value='';
+  if(el('prefMsg'))el('prefMsg').textContent='';
+  if(el('prefsBox'))el('prefsBox').open=false;
+  updatePrefsHints();
+  syncPrefsUi();
+}
+function updatePrefsHints(){
+  const modeEl=el('prefRetryMode'),hintEl=el('prefRetryHint');
+  const injHint=el('prefInjectHint'),txtEl=el('prefInjectText'),cntEl=el('prefInjectCount');
+  if(hintEl&&modeEl){
+    const mode=modeEl.value;
+    if(!currentGroupPrefs.retry_enabled){
+      hintEl.className='warn';
+      hintEl.textContent='管理员当前已关闭本组静默重试总开关，保存后待管理员重新开启才会生效。';
+    }else if(mode==='aggressive'){
+      hintEl.className='warn';
+      hintEl.textContent='提示：503 重试无法确认上游此前是否已计费，大上下文开启可能成倍增加无回执额度消耗；仅在未收到任何思考或正文前生效。';
+    }else if(mode==='safe'){
+      hintEl.className='';
+      hintEl.textContent='仅在未收到任何思考或正文前重试签名/建连失败与短暂 404/502，不重试 503。';
+    }else{
+      hintEl.className='';
+      hintEl.textContent='遇错立即返回前端，不做额外静默重试（不影响凭据自动轮换恢复）。';
+    }
+  }
+  if(injHint){
+    injHint.className=currentGroupPrefs.inject_enabled?'':'warn';
+    injHint.textContent=currentGroupPrefs.inject_enabled
+      ?'末条用户消息末尾会尽量保持前文不变，实际缓存命中以上游回执为准，且自动跳过工具回传轮；改系统提示词后首轮通常会重算缓存，并在符合条件的工具轮中继续生效。切后台会清空输入框，修改后请先保存。'
+      :'管理员当前已关闭本组提示词注入总开关，保存后待管理员重新开启才会生效。';
+  }
+  if(txtEl&&cntEl)cntEl.textContent=(txtEl.value||'').length+' / 8000 字';
+}
+function applyMemberPrefs(p){
+  if(!p||typeof p!=='object')return;
+  currentGroupPrefs={
+    retry_enabled:p.group_retry_enabled!==false,
+    inject_enabled:p.group_inject_enabled!==false
+  };
+  if(el('prefRetryMode'))el('prefRetryMode').value=retryLabels[p.retry_mode]?p.retry_mode:'off';
+  if(el('prefInjectEnabled'))el('prefInjectEnabled').checked=p.inject_enabled===true;
+  if(el('prefInjectPos'))el('prefInjectPos').value=posLabels[p.inject_position]?p.inject_position:'user_tail';
+  if(el('prefInjectSkipNonStream'))el('prefInjectSkipNonStream').checked=p.inject_skip_non_stream!==false;
+  if(el('prefInjectText'))el('prefInjectText').value=typeof p.inject_text==='string'?p.inject_text:'';
+  updatePrefsHints();
+}
+async function loadMemberPrefs(id){
+  if(!session||id!==generation)return;
+  prefsGetController?.abort();
+  const reqSeq=++prefsSeq;
+  prefsLoaded=false;
+  prefsState='loading';
+  syncPrefsUi();
+  if(el('prefMsg'))el('prefMsg').textContent='正在读取偏好配置…';
+  const ctrl=new AbortController();
+  prefsGetController=ctrl;
+  const activeSession=session;
+  try{
+    const r=await fetch('/family/api/prefs',{
+      headers:{Authorization:'Bearer '+activeSession.access_token,'New-Api-User':String(activeSession.user.id)},
+      cache:'no-store',redirect:'error',signal:ctrl.signal
+    });
+    if(id!==generation||reqSeq!==prefsSeq)return;
+    if(!r.ok){
+      prefsState='error';
+      prefsLoaded=false;
+      if(el('prefMsg'))el('prefMsg').textContent='读取偏好失败（HTTP '+r.status+'），请点击“重新读取偏好”重试。';
+      syncPrefsUi();
+      return;
+    }
+    const p=await r.json();
+    if(id!==generation||reqSeq!==prefsSeq)return;
+    prefsLoaded=true;
+    prefsState='ready';
+    applyMemberPrefs(p);
+    if(el('prefMsg'))el('prefMsg').textContent='';
+    syncPrefsUi();
+  }catch{
+    if(id!==generation||reqSeq!==prefsSeq)return;
+    prefsState='error';
+    prefsLoaded=false;
+    if(el('prefMsg'))el('prefMsg').textContent='读取偏好失败，请点击“重新读取偏好”重试。';
+    syncPrefsUi();
+  }finally{
+    if(id===generation&&reqSeq===prefsSeq)prefsGetController=null;
+  }
+}
+function formatPrefsSummary(p){
+  const retry=retryLabels[p?.retry_mode]||'关闭';
+  const inj=p?.inject_enabled
+    ?'已开（'+(posLabels[p.inject_position]||'末条用户末尾')+'，'+(p.inject_chars||0)+' 字'+(p.inject_skip_non_stream===false?'，含非流式':'，跳过非流式')+'）'
+    :(p?.inject_chars>0?'已关（已存 '+p.inject_chars+' 字）':'已关');
+  return '偏好：静默重试 '+retry+' · 提示词注入 '+inj;
+}
 const states={
   ok:['登录正常','已有成功记录，当前未检测到登录失效。'],
   pending:['待验证','凭据已保存，等待正常使用产生成功记录，无需反复导入。'],
@@ -185,6 +312,32 @@ function renderAdmin(data){
       if(value)authorize({type:'pair',code:value});
     };
   }
+  const sw=add(root,'article','','block');
+  add(sw,'h2','组功能总开关（免密钥）');
+  const gp=data.group_prefs||{retry_enabled:true,inject_enabled:true};
+  const swRow=add(sw,'div','','actions');
+  const rLabel=add(swRow,'label');
+  const rChk=add(rLabel,'input');rChk.type='checkbox';rChk.checked=gp.retry_enabled!==false;
+  add(rLabel,'span','允许本组静默重试');
+  const iLabel=add(swRow,'label');
+  const iChk=add(iLabel,'input');iChk.type='checkbox';iChk.checked=gp.inject_enabled!==false;
+  add(iLabel,'span','允许本组提示词注入');
+  const swBtn=add(swRow,'button','保存组开关');swBtn.type='button';
+  const swMsg=add(swRow,'small');swMsg.setAttribute('role','status');
+  swBtn.onclick=async()=>{
+    if(!session)return;
+    swBtn.disabled=true;swMsg.textContent='保存中…';
+    try{
+      const r=await fetch('/family/api/prefs',{method:'POST',cache:'no-store',redirect:'error',
+        headers:{'Content-Type':'application/json',Authorization:'Bearer '+session.access_token,'New-Api-User':String(session.user.id)},
+        body:JSON.stringify({...(data.group?{group:data.group}:{}),retry_enabled:rChk.checked,inject_enabled:iChk.checked})});
+      let body={};try{body=await r.json()}catch{}
+      if(!r.ok){swMsg.textContent=body.error||'保存失败';return;}
+      swMsg.textContent='已保存。';
+      await load();
+    }catch{swMsg.textContent='网络异常，请稍后重试。';}
+    finally{swBtn.disabled=false;}
+  };
   add(root,'h2','账号池','block');
   const accounts=add(root,'article');
   for(const a of data.accounts){
@@ -213,6 +366,7 @@ function renderAdmin(data){
     add(details,'summary',l.name+'　'+fmt(sum(l))+' Token · '+line+status.label,status.attention?'attention':'');
     add(details,'p',status.hint);
     add(details,'p','线路 '+l.slot+' · '+(acc?accountName(acc):'账号缺失')+' · '+(l.shared?'共享':'独享')+' · 在途 '+l.active);
+    add(details,'small',formatPrefsSummary(l.prefs));
     if(data.paired&&supported&&!l.draining){
       const row=add(details,'div','','actions');
       const select=add(row,'select');
@@ -319,6 +473,7 @@ function clear(){
   if(cf)cf.value='';
   if(cm)cm.textContent='';
   if(rb)rb.open=false;
+  resetMemberPrefs();
   const cg=el('congestion');
   if(cg){cg.replaceChildren();cg.hidden=true;}
   for(const key of ['identity','health','cards','tokens','summary','reset','history','extra','notice'])el(key).replaceChildren();
@@ -386,7 +541,12 @@ async function load(){
     }
     if(!response.ok)throw response.status;
     const data=await response.json();
-    if(id===generation)render(data,session.user);
+    if(id===generation){
+      render(data,session.user);
+      if(!data.admin){
+        loadMemberPrefs(id);
+      }
+    }
   }catch(err){
     if(id!==generation)return;
     clear();
@@ -470,6 +630,92 @@ if(cookieFile)cookieFile.onchange=async()=>{
   if(el('cookieMsg'))el('cookieMsg').textContent='已读取文件，点击“验证并更新”提交。';
 };
 if(cookieSubmit)cookieSubmit.onclick=renewCookies;
+function onPrefsEdit(){
+  prefsEditSeq++;
+  updatePrefsHints();
+  if(prefsState==='ready'&&el('prefMsg')){
+    el('prefMsg').textContent='有未保存的修改（切后台会清空输入框，离开前请点击“保存偏好”）。';
+  }
+}
+async function saveMemberPrefs(clearInject=false){
+  if(!prefsLoaded||prefsState!=='ready'||!session)return;
+  const msg=el('prefMsg');
+  if(clearInject){
+    prefsEditSeq++;
+    if(el('prefInjectText'))el('prefInjectText').value='';
+    if(el('prefInjectEnabled'))el('prefInjectEnabled').checked=false;
+    updatePrefsHints();
+  }
+  const payload={
+    retry_mode:el('prefRetryMode')?.value||'off',
+    inject_enabled:!!el('prefInjectEnabled')?.checked,
+    inject_position:el('prefInjectPos')?.value||'user_tail',
+    inject_text:el('prefInjectText')?.value||'',
+    inject_skip_non_stream:el('prefInjectSkipNonStream')?.checked!==false
+  };
+  if(payload.inject_enabled&&!payload.inject_text.trim()){
+    if(msg)msg.textContent='开启提示词注入前请先填写注入词。';
+    return;
+  }
+  prefsGetController?.abort();
+  prefsGetController=null;
+  const id=generation;
+  const postSeq=++prefsSeq;
+  const editBeforeSave=prefsEditSeq;
+  prefsState='saving';
+  syncPrefsUi();
+  if(msg)msg.textContent='正在保存…';
+  const ctrl=new AbortController();
+  prefsPostController=ctrl;
+  const activeSession=session;
+  try{
+    const r=await fetch('/family/api/prefs',{method:'POST',cache:'no-store',redirect:'error',
+      signal:ctrl.signal,
+      headers:{'Content-Type':'application/json',Authorization:'Bearer '+activeSession.access_token,'New-Api-User':String(activeSession.user.id)},
+      body:JSON.stringify(payload)});
+    let result={};try{result=await r.json()}catch{}
+    if(id!==generation||postSeq!==prefsSeq)return;
+    if(!r.ok){
+      prefsState='ready';
+      if(msg)msg.textContent=result.error||'保存失败，请稍后重试。';
+      syncPrefsUi();
+      return;
+    }
+    prefsState='ready';
+    if(prefsEditSeq!==editBeforeSave){
+      currentGroupPrefs={
+        retry_enabled:result.group_retry_enabled!==false,
+        inject_enabled:result.group_inject_enabled!==false
+      };
+      updatePrefsHints();
+      if(msg)msg.textContent='上一次保存已完成，当前表单仍有未保存的修改，请再次点击“保存偏好”。';
+    }else{
+      applyMemberPrefs(result);
+      if(msg)msg.textContent=clearInject?'已清空并关闭注入，下一条请求生效。':'偏好已保存，下一条请求生效。';
+    }
+    syncPrefsUi();
+  }catch{
+    if(id===generation&&postSeq===prefsSeq){
+      prefsState='ready';
+      if(msg)msg.textContent='网络异常，请稍后重试。';
+      syncPrefsUi();
+    }
+  }finally{
+    if(id===generation&&postSeq===prefsSeq){
+      prefsPostController=null;
+      if(prefsState==='saving')prefsState='ready';
+      syncPrefsUi();
+    }
+  }
+}
+for(const id of ['prefRetryMode','prefInjectEnabled','prefInjectPos','prefInjectSkipNonStream']){
+  if(el(id))el(id).onchange=onPrefsEdit;
+}
+if(el('prefInjectText'))el('prefInjectText').oninput=onPrefsEdit;
+if(el('prefSave'))el('prefSave').onclick=()=>saveMemberPrefs(false);
+if(el('prefClearInject'))el('prefClearInject').onclick=()=>saveMemberPrefs(true);
+if(el('prefReload'))el('prefReload').onclick=()=>{if(session&&prefsState==='error')loadMemberPrefs(generation)};
+resetMemberPrefs();
 window.addEventListener('pagehide',clear);
 window.addEventListener('pageshow',onVisible);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)clear();else onVisible()});

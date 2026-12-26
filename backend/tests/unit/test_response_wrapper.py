@@ -631,11 +631,129 @@ def test_flash_minimal_thinking_disabled_to_off(key, raw):
     assert w.prepare(untouched, "gemini-3.8-flash")[0] is untouched
 
 
-def test_mid_history_tool_turn_order_rejected():
-    bad = request(
+@pytest.mark.parametrize("complete", [False, True])
+def test_mid_history_plain_model_merged_into_tool_call(complete, caplog):
+    caplog.set_level("INFO", logger=w.__name__)
+    req = request(
+        familyComplete=complete,
+        tools=[{"functionDeclarations": [{"name": "lookup"}]}],
         contents=[
             {"role": "user", "parts": [{"text": "start"}]},
             {"role": "model", "parts": [{"text": "chatter"}]},
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {"name": "lookup", "id": "1"},
+                        "thoughtSignature": "sig-keep",
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "name": "lookup",
+                            "id": "1",
+                            "response": {"ok": True},
+                        }
+                    }
+                ],
+            },
+            {"role": "user", "parts": [{"text": "next"}]},
+        ],
+    )
+    before = req.model_dump()
+    out, mode = w.prepare(req, MODEL)
+    assert mode == ("buffer" if complete else "native")
+    assert req.model_dump() == before
+    assert len(out.contents) == 4
+    assert out.contents[0].role == "user"
+    assert out.contents[1].role == "model"
+    assert out.contents[1].parts[0].text == "chatter"
+    assert out.contents[1].parts[1].functionCall.id == "1"
+    assert out.contents[1].parts[1].thoughtSignature == "sig-keep"
+    assert out.contents[2].role == "tool"
+    assert out.contents[3].role == "user"
+    assert "merge_tool_order count=1" in caplog.text
+    assert normalize_gemini_request(out, MODEL).contents[1].parts[1].function_call
+
+
+def test_mid_history_multi_model_and_after_tool_merged_and_tail_combo():
+    req = request(
+        familyComplete=True,
+        tools=[{"functionDeclarations": [{"name": "lookup"}]}],
+        contents=[
+            {"role": "user", "parts": [{"text": "start"}]},
+            {"role": "model", "parts": [{"text": "m1"}]},
+            {"role": "assistant", "parts": [{"text": "m2"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "lookup", "id": "1"}}]},
+            {
+                "role": "tool",
+                "parts": [
+                    {"functionResponse": {"name": "lookup", "id": "1", "response": {"ok": True}}}
+                ],
+            },
+            {"role": "model", "parts": [{"text": "m3"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "lookup", "id": "2"}}]},
+            {
+                "role": "tool",
+                "parts": [
+                    {"functionResponse": {"name": "lookup", "id": "2", "response": {"ok": True}}}
+                ],
+            },
+            {"role": "model", "parts": [{"text": "tail-text"}]},
+        ],
+    )
+    out, mode = w.prepare(req, MODEL)
+    assert mode == "buffer"
+    assert [c.role for c in out.contents] == ["user", "model", "tool", "model", "tool", "model", "user"]
+    assert [p.text for p in out.contents[1].parts[:2]] == ["m1", "m2"]
+    assert out.contents[1].parts[2].functionCall.id == "1"
+    assert out.contents[3].parts[0].text == "m3"
+    assert out.contents[3].parts[1].functionCall.id == "2"
+    assert out.contents[5].parts[0].text == "tail-text"
+    assert "继续" in out.contents[6].parts[0].text
+
+
+def test_consecutive_plain_model_turns_untouched():
+    req = request(
+        contents=[
+            {"role": "user", "parts": [{"text": "start"}]},
+            {"role": "model", "parts": [{"text": "a"}]},
+            {"role": "model", "parts": [{"text": "b"}]},
+            {"role": "user", "parts": [{"text": "next"}]},
+        ]
+    )
+    out, _ = w.prepare(req, MODEL)
+    assert out is req
+
+
+def test_mid_history_tool_turn_order_rejected(caplog):
+    caplog.set_level("INFO", logger=w.__name__)
+    orphan_fc = request(
+        contents=[
+            {"role": "user", "parts": [{"text": "start"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "lookup", "id": "1"}}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "lookup", "id": "2"}}]},
+            {
+                "role": "tool",
+                "parts": [
+                    {"functionResponse": {"name": "lookup", "id": "2", "response": {"ok": True}}}
+                ],
+            },
+            {"role": "user", "parts": [{"text": "next"}]},
+        ]
+    )
+    with pytest.raises(w.HTTPException, match="工具调用顺序异常") as exc:
+        w.prepare(orphan_fc, MODEL)
+    assert exc.value.status_code == 400
+    assert "family_tail=tool_order" in caplog.text
+
+    leading_model = request(
+        contents=[
+            {"role": "model", "parts": [{"text": "greeting"}]},
             {"role": "model", "parts": [{"functionCall": {"name": "lookup", "id": "1"}}]},
             {
                 "role": "tool",
@@ -646,9 +764,20 @@ def test_mid_history_tool_turn_order_rejected():
             {"role": "user", "parts": [{"text": "next"}]},
         ]
     )
-    with pytest.raises(w.HTTPException, match="工具调用顺序异常") as exc:
-        w.prepare(bad, MODEL)
-    assert exc.value.status_code == 400
+    with pytest.raises(w.HTTPException, match="工具调用顺序异常") as exc2:
+        w.prepare(leading_model, MODEL)
+    assert exc2.value.status_code == 400
+
+    trailing_pending = request(
+        contents=[
+            {"role": "user", "parts": [{"text": "start"}]},
+            {"role": "model", "parts": [{"text": "chatter"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "lookup", "id": "1"}}]},
+        ]
+    )
+    with pytest.raises(w.HTTPException, match="回传工具结果") as exc3:
+        w.prepare(trailing_pending, MODEL)
+    assert exc3.value.status_code == 400
 
     good = request(
         contents=[
@@ -670,3 +799,192 @@ def test_mid_history_tool_turn_order_rejected():
         ]
     )
     assert w.prepare(good, MODEL)[0] is good
+
+
+@pytest.mark.asyncio
+async def test_wrap_tool_spec_only_on_wrap_and_idempotent_with_prefs():
+    from aistudio_api.family.prefs import EffectivePrefs
+
+    # Plain text wrap carries enhanced description & field description once
+    req = request(
+        familyComplete=True,
+        systemInstruction={"role": "user", "parts": [{"text": "base-sys"}]},
+        contents=[{"role": "user", "parts": [{"text": "write markdown"}]}],
+    )
+    prefs = EffectivePrefs(
+        retry_mode="off",
+        inject_enabled=True,
+        inject_position="user_tail",
+        inject_text="MY_PERSONAL_PREF",
+        inject_skip_non_stream=True,
+        group_retry_enabled=True,
+        group_inject_enabled=True,
+    )
+    wrapped, mode = w.prepare(req, MODEL, stream=True, prefs=prefs)
+    assert mode == "wrap"
+    assert len(wrapped.tools) == 1
+    decls = wrapped.tools[0].functionDeclarations
+    assert len(decls) == 1
+    decl = decls[0]
+    assert decl["name"] == w.TOOL
+    desc = decl["description"]
+    assert w.TOOL in desc and "display_stream" in desc
+    assert "Markdown" in desc and "line breaks" in desc
+    assert "Do not repeat" in desc and "do not mention" in desc
+    assert "output_reply" not in str(wrapped.tools)
+    assert '"content"' not in str(wrapped.tools)
+    assert w.TOOL not in str(wrapped.systemInstruction)
+    assert w.TOOL not in str(wrapped.contents)
+    assert [p.text for p in wrapped.contents[-1].parts] == ["write markdown", "MY_PERSONAL_PREF"]
+
+    # Repeated prepare (e.g. retry) stays wrap and does not duplicate descriptions
+    wrapped2, mode2 = w.prepare(wrapped, MODEL, stream=True)
+    assert mode2 == "wrap" and wrapped2 is wrapped
+    assert len(wrapped2.tools[0].functionDeclarations) == 1
+    assert wrapped2.tools[0].functionDeclarations[0]["description"] == desc
+
+    # Normalized wire payload preserves tool description & schema cleanly
+    norm = normalize_gemini_request(wrapped, MODEL)
+    assert w.TOOL in str(norm.tools)
+    assert "display_stream" in str(norm.tools)
+    assert norm.tool_config[1] == [2, [w.TOOL]]
+
+    # Non-wrap routes never attach wrap tool description
+    native_req = request(familyComplete=False)
+    native_out, native_mode = w.prepare(native_req, MODEL, stream=True, prefs=prefs)
+    assert native_mode == "native" and native_out.tools is None
+
+    mcp_req = request(
+        familyComplete=True,
+        tools=[{"functionDeclarations": [{"name": "ext_tool", "description": "ext"}]}],
+    )
+    mcp_out, mcp_mode = w.prepare(mcp_req, MODEL, stream=True, prefs=prefs)
+    assert mcp_mode == "buffer" and w.TOOL not in str(mcp_out.tools)
+
+    media_req = request(
+        familyComplete=True,
+        contents=[{"role": "user", "parts": [{"inlineData": {"mimeType": "image/png", "data": "AA=="}}]}],
+    )
+    media_out, media_mode = w.prepare(media_req, MODEL, stream=True, prefs=prefs)
+    assert media_mode == "native" and media_out.tools is None
+
+    json_req = request(
+        familyComplete=True,
+        generationConfig={"responseMimeType": "application/json"},
+    )
+    json_out, json_mode = w.prepare(json_req, MODEL, stream=True, prefs=prefs)
+    assert json_mode == "native" and json_out.tools is None
+
+    cache_req = request(familyComplete=True, cachedContent="cachedContents/abc")
+    cache_out, cache_mode = w.prepare(cache_req, MODEL, stream=True, prefs=prefs)
+    assert cache_mode == "buffer" and cache_out.tools is None
+
+    tool_resp_req = request(
+        familyComplete=True,
+        contents=[
+            {"role": "model", "parts": [{"functionCall": {"name": "lookup", "id": "1"}}]},
+            {"role": "tool", "parts": [{"functionResponse": {"name": "lookup", "id": "1", "response": {"ok": True}}}]},
+        ],
+    )
+    tr_out, tr_mode = w.prepare(tool_resp_req, MODEL, stream=True, prefs=prefs)
+    assert tr_mode == "native" and tr_out.tools is None
+
+    # Extraction delivers multi-paragraph Markdown once, discarding duplicate plain text
+    md = "# Title\n\nParagraph 1.\n\n- item 1\n- item 2\n"
+    res = await collect(("body", "dup plain"), ("tool_calls", [call(md, "c1")]), ("finish_reason", 1))
+    assert res == [("body", md), ("finish_reason", 1)]
+    parts = w.complete_parts(
+        [
+            CandidatePart(kind="text", text="dup plain", has_text=True),
+            CandidatePart(kind="function_call", payload=call(md, "c1")),
+        ],
+        1,
+        "wrap",
+    )
+    assert [p.text for p in parts] == [md]
+
+
+@pytest.mark.parametrize("pos", ["user_tail", "system_suffix", "system_prefix"])
+@pytest.mark.parametrize("complete", [False, True])
+def test_prepare_repeat_with_same_prefs_is_idempotent(pos: str, complete: bool):
+    from aistudio_api.family.prefs import EffectivePrefs
+
+    marker = "MEMBER_PREF_ONCE_ONLY"
+    prefs = EffectivePrefs(
+        retry_mode="off",
+        inject_enabled=True,
+        inject_position=pos,
+        inject_text=marker,
+        inject_skip_non_stream=True,
+        group_retry_enabled=True,
+        group_inject_enabled=True,
+    )
+    req = request(
+        familyComplete=complete,
+        systemInstruction={"role": "user", "parts": [{"text": "sys"}]},
+        contents=[{"role": "user", "parts": [{"text": "hello"}]}],
+    )
+    out1, mode1 = w.prepare(req, MODEL, stream=True, prefs=prefs)
+    out2, mode2 = w.prepare(out1, MODEL, stream=True, prefs=prefs)
+    assert mode1 == mode2 == ("wrap" if complete else "native")
+    assert str(out1.model_dump()).count(marker) == 1
+    assert str(out2.model_dump()).count(marker) == 1
+    if complete:
+        assert len(out2.tools[0].functionDeclarations) == 1
+        assert str(out2.tools).count(w.WRAP_TOOL_DESCRIPTION) == 1
+
+    # Does not delete duplicate text already written by the user
+    dup_req = request(
+        familyComplete=complete,
+        systemInstruction={"role": "user", "parts": [{"text": marker if pos != "user_tail" else "sys"}]},
+        contents=[{"role": "user", "parts": [{"text": marker if pos == "user_tail" else "hello"}]}],
+    )
+    dup1, _ = w.prepare(dup_req, MODEL, stream=True, prefs=prefs)
+    dup2, _ = w.prepare(dup1, MODEL, stream=True, prefs=prefs)
+    assert str(dup1.model_dump()).count(marker) == 2
+    assert str(dup2.model_dump()).count(marker) == 2
+
+
+def test_delivery_events_has_tools_tracks_client_tools_only(tmp_path):
+    from aistudio_api.family.bindings import Bindings
+    from aistudio_api.family.usage import Usage, current_usage
+
+    b = Bindings(tmp_path / "tools_metric.db")
+    b.bind(1, 2, "acc-1")
+    b.pause(1, False)
+    try:
+        cases = [
+            ("native_plain", request(familyComplete=False), False, "native", 0),
+            ("wrap_plain", request(familyComplete=True), True, "wrap", 0),
+            (
+                "mcp_tools",
+                request(
+                    familyComplete=True,
+                    tools=[{"functionDeclarations": [{"name": "lookup"}]}],
+                ),
+                False,
+                "buffer",
+                1,
+            ),
+        ]
+        for label, req, repeat, exp_mode, exp_has_tools in cases:
+            with b.acquire(2) as binding:
+                u = Usage(b.db, binding.version)
+                tok = current_usage.set(u)
+                try:
+                    u.start(MODEL, True, bool(req.familyComplete))
+                    out, mode = w.prepare(req, MODEL)
+                    assert mode == exp_mode, label
+                    if repeat:
+                        out, mode = w.prepare(out, MODEL)
+                        assert mode == exp_mode, label
+                finally:
+                    current_usage.reset(tok)
+                    u.close()
+                row = b.db.execute(
+                    "SELECT mode, has_tools FROM delivery_events WHERE request_id=?",
+                    (u.id,),
+                ).fetchone()
+                assert row == (exp_mode, exp_has_tools), label
+    finally:
+        b.close()

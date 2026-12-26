@@ -122,6 +122,22 @@ def open_database(path: Path) -> sqlite3.Connection:
             PRIMARY KEY(request_id,seq),
             FOREIGN KEY(request_id,seq) REFERENCES attempts(request_id,seq)
         );
+        CREATE TABLE IF NOT EXISTS group_prefs (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            retry_enabled INTEGER NOT NULL DEFAULT 1 CHECK(retry_enabled IN (0,1)),
+            inject_enabled INTEGER NOT NULL DEFAULT 1 CHECK(inject_enabled IN (0,1)),
+            updated_ns INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO group_prefs(id,retry_enabled,inject_enabled,updated_ns) VALUES(1,1,1,0);
+        CREATE TABLE IF NOT EXISTS member_prefs (
+            member INTEGER PRIMARY KEY,
+            retry_mode TEXT NOT NULL DEFAULT 'off' CHECK(retry_mode IN ('off','safe','aggressive')),
+            inject_enabled INTEGER NOT NULL DEFAULT 0 CHECK(inject_enabled IN (0,1)),
+            inject_position TEXT NOT NULL DEFAULT 'user_tail' CHECK(inject_position IN ('user_tail','system_suffix','system_prefix')),
+            inject_text TEXT NOT NULL DEFAULT '',
+            inject_skip_non_stream INTEGER NOT NULL DEFAULT 1 CHECK(inject_skip_non_stream IN (0,1)),
+            updated_ns INTEGER NOT NULL DEFAULT 0
+        );
         CREATE INDEX IF NOT EXISTS by_request_time ON requests(started_ns);
         CREATE VIEW IF NOT EXISTS usage_by_attempt AS
             SELECT r.node,b.member,b.slot,b.account,r.binding,r.model,r.streaming,r.complete,a.*

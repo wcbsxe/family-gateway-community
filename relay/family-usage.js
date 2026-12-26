@@ -397,4 +397,204 @@ function configureCookies(authPort) {
   return cookiesHandler(authPort, port, null);
 }
 
-module.exports = {configure, handler, configureCookies, cookiesHandler, mergeCongestion};
+const MAX_INJECT_TEXT_CHARS = 8000;
+const RETRY_MODES = ['off', 'safe', 'aggressive'];
+const INJECT_POSITIONS = ['user_tail', 'system_suffix', 'system_prefix'];
+
+function sanitizeMemberPrefsPayload(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new Error('invalid prefs payload');
+  }
+  const gp = device.groupPrefs({
+    retry_enabled: body.group_retry_enabled,
+    inject_enabled: body.group_inject_enabled,
+  });
+  const text = typeof body.inject_text === 'string' ? body.inject_text : '';
+  return {
+    retry_mode: RETRY_MODES.includes(body.retry_mode) ? body.retry_mode : 'off',
+    inject_enabled: body.inject_enabled === true,
+    inject_position: INJECT_POSITIONS.includes(body.inject_position) ? body.inject_position : 'user_tail',
+    inject_text: text.length <= MAX_INJECT_TEXT_CHARS ? text : text.slice(0, MAX_INJECT_TEXT_CHARS),
+    inject_skip_non_stream: body.inject_skip_non_stream !== false,
+    group_retry_enabled: gp.retry_enabled,
+    group_inject_enabled: gp.inject_enabled,
+  };
+}
+
+function prefsHandler(authPort, usagePort, key, opts = {}) {
+  const windowMs = opts.windowMs ?? 300000;
+  const maxAttempts = opts.maxAttempts ?? 20;
+  const maxBytes = opts.maxBytes ?? 32 * 1024;
+  const timeoutMs = opts.timeoutMs ?? 8000;
+  const attempts = new Map();
+
+  return async (req, res) => {
+    function send(status, data, extraHeaders = {}) {
+      if (res.destroyed) return;
+      res.writeHead(status, {'Content-Type':'application/json; charset=utf-8',
+        'Cache-Control':'private, no-store', 'X-Content-Type-Options':'nosniff',
+        'Cross-Origin-Resource-Policy':'same-origin', ...extraHeaders});
+      res.end(JSON.stringify(data));
+    }
+    if (key === null) return send(503, {error:'偏好配置服务配置不可用'});
+    if (!key) return send(404, {error:'接口未启用'});
+    if (!['GET', 'POST'].includes(req.method)) return send(405, {error:'只支持 GET 或 POST'});
+    if (req.headers['sec-fetch-site'] && !['same-origin','none'].includes(req.headers['sec-fetch-site'])) {
+      return send(403, {error:'请从本站访问'});
+    }
+    if (req.method === 'POST' && !/^application\/json\b/i.test(req.headers['content-type'] || '')) {
+      return send(415, {error:'仅支持 JSON 请求'});
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    res.once('close', () => controller.abort());
+    try {
+      const {member,admin,group,role} = await identity(req, authPort, controller.signal);
+      const members = process.env.FAMILY_PANEL_SOCKET ? roster() : null;
+      if (!admin && members && (role !== 1 || !groups.includes(group) || !members[group].some(m => String(m.id) === member))) {
+        throw new FamilyError(403, '未加入此家庭组');
+      }
+      if (req.method === 'GET') {
+        if (admin) throw new FamilyError(403, '管理员请在面板查看组开关和成员偏好摘要');
+        const second = Boolean(members && group === 'family02');
+        const channel = second
+          ? fs.readFileSync(process.env.CREDENTIALS_DIRECTORY + '/family-channel-02', 'utf8').trim()
+          : key;
+        const {status, body} = await readLocal(
+          second ? process.env.FAMILY_PANEL_SOCKET : usagePort,
+          '/api/family/me/prefs',
+          {'x-family-member': member, 'x-goog-api-key': channel},
+          controller.signal,
+          undefined,
+          true
+        );
+        if (status === 403) throw new FamilyError(403, '成员未绑定或线路已暂停');
+        if (status !== 200) throw new Error('prefs unavailable');
+        return send(200, sanitizeMemberPrefsPayload(body));
+      }
+
+      const now = Date.now();
+      const bucketKey = admin ? 'admin:1' : (members ? group : 'single') + ':' + member;
+      const recent = (attempts.get(bucketKey) || []).filter(ts => now - ts < windowMs);
+      if (recent.length >= maxAttempts) {
+        const waitSec = Math.max(1, Math.ceil((windowMs - (now - recent[0])) / 1000));
+        attempts.set(bucketKey, recent);
+        return send(429, {error:'操作过于频繁，请稍后再试'}, {'Retry-After': String(waitSec)});
+      }
+      recent.push(now);
+      attempts.set(bucketKey, recent);
+
+      let parsed;
+      try {
+        parsed = await readJsonBody(req, maxBytes);
+      } catch (err) {
+        if (err instanceof FamilyError && err.status === 413) {
+          throw new FamilyError(413, '配置内容超出 32KB 限制');
+        }
+        throw err;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new FamilyError(400, '请求体无效');
+      }
+
+      if (admin) {
+        let targetGroup;
+        if (members) {
+          if (!groups.includes(parsed.group)) throw new FamilyError(400, '请指定有效的家庭组');
+          targetGroup = parsed.group;
+        } else if (parsed.group !== undefined && parsed.group !== null && parsed.group !== '') {
+          throw new FamilyError(400, '请指定有效的家庭组');
+        }
+        if (typeof parsed.retry_enabled !== 'boolean' || typeof parsed.inject_enabled !== 'boolean') {
+          throw new FamilyError(400, '组开关参数无效');
+        }
+        const second = Boolean(members && targetGroup === 'family02');
+        const ctrlKey = fs.readFileSync(
+          process.env.CREDENTIALS_DIRECTORY + '/family-control' + (second ? '-02' : ''),
+          'utf8'
+        ).trim();
+        const {status, body} = await readLocal(
+          second ? process.env.FAMILY_PANEL_SOCKET : usagePort,
+          '/api/family/control/prefs',
+          {'x-family-control': ctrlKey, 'content-type': 'application/json'},
+          controller.signal,
+          JSON.stringify({retry_enabled: parsed.retry_enabled, inject_enabled: parsed.inject_enabled}),
+          true
+        );
+        if (status === 400 || status === 403) {
+          const detail = typeof body?.detail === 'string' && body.detail.trim()
+            ? body.detail.trim().slice(0, 200)
+            : '组开关保存失败';
+          throw new FamilyError(status, detail);
+        }
+        if (status !== 200) throw new Error('prefs unavailable');
+        return send(200, {ok: true, group_prefs: device.groupPrefs(body?.group_prefs)});
+      }
+
+      if (!RETRY_MODES.includes(parsed.retry_mode)) throw new FamilyError(400, '重试档位无效');
+      if (!INJECT_POSITIONS.includes(parsed.inject_position)) throw new FamilyError(400, '注入位置无效');
+      if (typeof parsed.inject_enabled !== 'boolean' || typeof parsed.inject_skip_non_stream !== 'boolean') {
+        throw new FamilyError(400, '开关参数无效');
+      }
+      if (typeof parsed.inject_text !== 'string') throw new FamilyError(400, '注入词格式无效');
+      if (parsed.inject_text.includes('\0')) throw new FamilyError(400, '注入词不能包含空字符');
+      if (parsed.inject_text.length > MAX_INJECT_TEXT_CHARS) {
+        throw new FamilyError(400, '注入词长度不能超过 ' + MAX_INJECT_TEXT_CHARS + ' 字');
+      }
+      if (parsed.inject_enabled && !parsed.inject_text.trim()) {
+        throw new FamilyError(400, '开启提示词注入前请先填写注入词');
+      }
+      const second = Boolean(members && group === 'family02');
+      const channel = second
+        ? fs.readFileSync(process.env.CREDENTIALS_DIRECTORY + '/family-channel-02', 'utf8').trim()
+        : key;
+      const payload = JSON.stringify({
+        retry_mode: parsed.retry_mode,
+        inject_enabled: parsed.inject_enabled,
+        inject_position: parsed.inject_position,
+        inject_text: parsed.inject_text,
+        inject_skip_non_stream: parsed.inject_skip_non_stream,
+      });
+      const {status, body} = await readLocal(
+        second ? process.env.FAMILY_PANEL_SOCKET : usagePort,
+        '/api/family/me/prefs',
+        {'x-family-member': member, 'x-goog-api-key': channel, 'content-type': 'application/json'},
+        controller.signal,
+        payload,
+        true
+      );
+      if (status === 400 || status === 403) {
+        const detail = typeof body?.detail === 'string' && body.detail.trim()
+          ? body.detail.trim().slice(0, 200)
+          : status === 403 ? '成员未绑定或线路已暂停' : '偏好配置无效';
+        throw new FamilyError(status, detail);
+      }
+      if (status === 422) throw new FamilyError(400, '偏好配置格式无效');
+      if (status !== 200) throw new Error('prefs unavailable');
+      return send(200, sanitizeMemberPrefsPayload(body));
+    } catch (err) {
+      if (err instanceof FamilyError) return send(err.status, {error: err.message});
+      send(503, {error:'暂时无法访问偏好配置，请稍后重试'});
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+function configurePrefs(authPort) {
+  if (!process.env.FAMILY_USAGE_PORT) return prefsHandler(authPort);
+  const port = Number(process.env.FAMILY_USAGE_PORT);
+  try {
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || !process.env.CREDENTIALS_DIRECTORY) {
+      throw new Error('Invalid family prefs configuration');
+    }
+    const key = fs.readFileSync(process.env.CREDENTIALS_DIRECTORY + '/family-channel','utf8').trim();
+    if (key) return prefsHandler(authPort, port, key);
+  } catch {
+    // 偏好配置异常时保留原有模型入口。
+  }
+  console.error('Family prefs unavailable: check port and systemd credential');
+  return prefsHandler(authPort, port, null);
+}
+
+module.exports = {configure, handler, configureCookies, cookiesHandler, configurePrefs, prefsHandler, mergeCongestion};

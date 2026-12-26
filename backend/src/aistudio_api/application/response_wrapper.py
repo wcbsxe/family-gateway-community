@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import time
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterator
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from fastapi import HTTPException
 
@@ -23,6 +24,9 @@ from aistudio_api.infrastructure.gateway.wire_parser import (
     is_terminal_wire_finish_reason,
 )
 
+if TYPE_CHECKING:
+    from aistudio_api.family.prefs import EffectivePrefs
+
 Mode = Literal["native", "buffer", "wrap"]
 logger = logging.getLogger(__name__)
 CHAT_MODELS = {
@@ -33,6 +37,36 @@ CHAT_MODELS = {
     "gemini-3.8-flash",
 }
 TOOL = "emit_complete_response"
+WRAP_TOOL_DESCRIPTION = (
+    f"Submit the entire final answer for this turn in a single call to the {TOOL} "
+    "tool using the display_stream field. Preserve all original formatting, "
+    "paragraphs, line breaks, punctuation, and Markdown verbatim. Do not repeat "
+    "the answer in a regular text message, and do not mention the tool name, "
+    "field name, or invocation process inside the answer."
+)
+WRAP_FIELD_DESCRIPTION = (
+    "The complete final answer text for this turn, preserving exact paragraphs, "
+    "line breaks, punctuation, and Markdown, without mentioning the tool or "
+    "field name."
+)
+_WRAP_TOOL_DECLARATION = {
+    "name": TOOL,
+    "description": WRAP_TOOL_DESCRIPTION,
+    "parameters": {
+        "type": "OBJECT",
+        "properties": {
+            "display_stream": {
+                "type": "STRING",
+                "description": WRAP_FIELD_DESCRIPTION,
+            }
+        },
+        "required": ["display_stream"],
+    },
+}
+_WRAP_TOOL_CONFIG = {
+    "functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [TOOL]}
+}
+_INJECTED_REQUEST_IDS: set[int] = set()
 MAX_BYTES = 4 * 1024 * 1024
 CHUNK = 8192
 UPSTREAM_ROUND_LIMIT_SECONDS = 550.0
@@ -176,18 +210,62 @@ def _normalize_tail(req: GeminiGenerateContentRequest) -> GeminiGenerateContentR
     return req.model_copy(update={"contents": turns[:end]})
 
 
+def _is_model_role(turn: GeminiContent) -> bool:
+    return (turn.role or "user").lower() in ("model", "assistant")
+
+
+def _has_function_call(turn: GeminiContent) -> bool:
+    return any(p.functionCall is not None for p in turn.parts)
+
+
+def _has_function_response(turn: GeminiContent) -> bool:
+    return any(p.functionResponse is not None for p in turn.parts)
+
+
 def _check_tool_turn_order(req: GeminiGenerateContentRequest) -> None:
     """Reject out-of-order mid-history function calls with an actionable notice."""
     for idx in range(1, len(req.contents)):
         turn = req.contents[idx]
-        if any(p.functionCall is not None for p in turn.parts):
-            prev_role = (req.contents[idx - 1].role or "user").lower()
-            if prev_role in ("model", "assistant"):
-                logger.info("family_tail=tool_order")
-                raise HTTPException(
-                    400,
-                    detail="对话历史中的工具调用顺序异常（工具调用必须紧跟在用户消息或工具结果之后），请删除异常的工具消息楼层或新开对话再试。",
+        if _has_function_call(turn) and _is_model_role(req.contents[idx - 1]):
+            logger.info("family_tail=tool_order")
+            raise HTTPException(
+                400,
+                detail="对话历史中的工具调用顺序异常（工具调用必须紧跟在用户消息或工具结果之后），请删除异常的工具消息楼层或新开对话再试。",
+            )
+
+
+def _normalize_tool_turn_order(
+    req: GeminiGenerateContentRequest,
+) -> GeminiGenerateContentRequest:
+    """Merge preceding plain model turns into a subsequent model functionCall turn."""
+    out: list[GeminiContent] = []
+    merged_turns = 0
+    for turn in req.contents:
+        if (
+            _is_model_role(turn)
+            and _has_function_call(turn)
+            and out
+            and _is_model_role(out[-1])
+        ):
+            start = len(out)
+            while start > 0 and _is_model_role(out[start - 1]):
+                start -= 1
+            if start > 0 and all(
+                not _has_function_call(m) and not _has_function_response(m)
+                for m in out[start:]
+            ):
+                merged_parts = [p for m in out[start:] for p in m.parts] + list(
+                    turn.parts
                 )
+                merged_turns += len(out) - start
+                out[start:] = [turn.model_copy(update={"parts": merged_parts})]
+                continue
+        out.append(turn)
+    if merged_turns > 0:
+        logger.info("family_tail=merge_tool_order count=%d", merged_turns)
+        req = req.model_copy(update={"contents": out})
+    _check_tool_turn_order(req)
+    return req
 
 
 def _normalize_thinking(
@@ -220,33 +298,20 @@ def _normalize_thinking(
     )
 
 
-def prepare(
-    req: GeminiGenerateContentRequest, model: str
-) -> tuple[GeminiGenerateContentRequest, Mode]:
+def _apply_prompt_injection(
+    req: GeminiGenerateContentRequest,
+    bare_model: str,
+    *,
+    stream: bool,
+    prefs: EffectivePrefs | None,
+) -> GeminiGenerateContentRequest:
+    """Apply per-member prompt injection safely without mutating input or logging text."""
+    if prefs is None or not prefs.inject_enabled:
+        return req
+    text = prefs.inject_text.strip()
+    if not text or bare_model not in CHAT_MODELS:
+        return req
     cfg = req.generationConfig
-
-    def select(mode: Mode, reason: str) -> Mode:
-        if usage := current_usage.get():
-            cap = cfg.maxOutputTokens if cfg else None
-            usage.route = (
-                mode, reason, bool(req.tools or req.toolConfig),
-                bool(cfg and (cfg.responseSchema is not None or cfg.responseMimeType == "application/json")),
-                bool(cfg and cfg.stopSequences),
-                cap if cap and cap < 2**63 else None,
-            )
-        return mode
-
-    bare_model = model.removeprefix("models/")
-    supported = bare_model in CHAT_MODELS
-    if supported:
-        req = _normalize_tail(req)
-        _check_tool_turn_order(req)
-        req = _normalize_thinking(req, bare_model)
-        cfg = req.generationConfig
-    if not req.familyComplete:
-        return req, select("native", "disabled")
-    if not supported:
-        return req, select("native", "model")
     if cfg and (
         cfg.responseSchema is not None
         or cfg.responseMimeType not in (None, "text/plain")
@@ -255,42 +320,178 @@ def prepare(
         or cfg.speechConfig is not None
         or cfg.videoConfig is not None
     ):
-        return req, select("native", "output_config")
+        logger.info("family_inject=skip_output_config")
+        return req
+    if prefs.inject_skip_non_stream and not stream:
+        logger.info("family_inject=skip_non_stream")
+        return req
+    pos = prefs.inject_position
+    if pos == "user_tail":
+        if not req.contents:
+            return req
+        last = req.contents[-1]
+        if _is_model_role(last) or _has_function_response(last):
+            logger.info("family_inject=skip_tool_response")
+            return req
+        updated_last = last.model_copy(
+            update={"parts": [*last.parts, GeminiPart(text=text)]}
+        )
+        logger.info("family_inject=user_tail chars=%d", len(text))
+        return req.model_copy(update={"contents": [*req.contents[:-1], updated_last]})
+    if pos == "system_suffix":
+        if req.systemInstruction is not None:
+            updated_sys = req.systemInstruction.model_copy(
+                update={"parts": [*req.systemInstruction.parts, GeminiPart(text=text)]}
+            )
+        else:
+            updated_sys = GeminiContent(role="user", parts=[GeminiPart(text=text)])
+        logger.info("family_inject=system_suffix chars=%d", len(text))
+        return req.model_copy(update={"systemInstruction": updated_sys})
+    if pos == "system_prefix":
+        if req.systemInstruction is not None:
+            updated_sys = req.systemInstruction.model_copy(
+                update={"parts": [GeminiPart(text=text), *req.systemInstruction.parts]}
+            )
+        else:
+            updated_sys = GeminiContent(role="user", parts=[GeminiPart(text=text)])
+        logger.info("family_inject=system_prefix chars=%d", len(text))
+        return req.model_copy(update={"systemInstruction": updated_sys})
+    return req
+
+
+def _is_wrap_tool_request(req: GeminiGenerateContentRequest) -> bool:
+    if not req.tools or len(req.tools) != 1:
+        return False
+    decls = req.tools[0].functionDeclarations
+    return (
+        isinstance(decls, list)
+        and len(decls) == 1
+        and decls[0] == _WRAP_TOOL_DECLARATION
+        and req.toolConfig == _WRAP_TOOL_CONFIG
+    )
+
+
+def _mark_prompt_injected(req: GeminiGenerateContentRequest) -> None:
+    req_id = id(req)
+    if req_id not in _INJECTED_REQUEST_IDS:
+        _INJECTED_REQUEST_IDS.add(req_id)
+        weakref.finalize(req, _INJECTED_REQUEST_IDS.discard, req_id)
+
+
+def prepare(
+    req: GeminiGenerateContentRequest,
+    model: str,
+    *,
+    stream: bool = True,
+    prefs: EffectivePrefs | None = None,
+) -> tuple[GeminiGenerateContentRequest, Mode]:
+    """Prepare a request once before retry loops; idempotent if re-called on its output."""
+    cfg = req.generationConfig
+    prompt_injected = id(req) in _INJECTED_REQUEST_IDS
+    client_has_tools = bool(
+        (req.tools or req.toolConfig) and not _is_wrap_tool_request(req)
+    )
+
+    def finish(
+        out: GeminiGenerateContentRequest, mode: Mode, reason: str
+    ) -> tuple[GeminiGenerateContentRequest, Mode]:
+        if prompt_injected:
+            _mark_prompt_injected(out)
+        if usage := current_usage.get():
+            cap = cfg.maxOutputTokens if cfg else None
+            usage.route = (
+                mode,
+                reason,
+                client_has_tools,
+                bool(
+                    cfg
+                    and (
+                        cfg.responseSchema is not None
+                        or cfg.responseMimeType == "application/json"
+                    )
+                ),
+                bool(cfg and cfg.stopSequences),
+                cap if cap and cap < 2**63 else None,
+            )
+        return out, mode
+
+    bare_model = model.removeprefix("models/")
+    supported = bare_model in CHAT_MODELS
+    if supported:
+        req = _normalize_tail(req)
+        req = _normalize_tool_turn_order(req)
+        req = _normalize_thinking(req, bare_model)
+        if not prompt_injected:
+            injected_req = _apply_prompt_injection(
+                req, bare_model, stream=stream, prefs=prefs
+            )
+            if injected_req is not req:
+                req = injected_req
+                prompt_injected = True
+        cfg = req.generationConfig
+    if not req.familyComplete:
+        return finish(req, "native", "disabled")
+    if not supported:
+        return finish(req, "native", "model")
+    if cfg and (
+        cfg.responseSchema is not None
+        or cfg.responseMimeType not in (None, "text/plain")
+        or cfg.responseModalities not in (None, [], ["TEXT"])
+        or cfg.imageConfig is not None
+        or cfg.speechConfig is not None
+        or cfg.videoConfig is not None
+    ):
+        return finish(req, "native", "output_config")
     if any(
         p.inlineData or p.fileData or p.videoMetadata or p.speechMetadata
         for c in req.contents
         for p in c.parts
     ):
-        return req, select("native", "media_input")
+        return finish(req, "native", "media_input")
+    if not req.cachedContent and _is_wrap_tool_request(req):
+        return finish(req, "wrap", "text")
     if req.tools or req.toolConfig or req.cachedContent:
-        return req, select("buffer", "tools" if req.tools or req.toolConfig else "cache")
+        return finish(req, "buffer", "tools" if req.tools or req.toolConfig else "cache")
     if any(
         p.text is None or p.functionCall or p.functionResponse
         for c in req.contents
         for p in c.parts
     ):
-        return req, select("native", "history")
+        return finish(req, "native", "history")
     tool = GeminiTool(
         functionDeclarations=[
             {
-                "name": TOOL,
-                "description": "Deliver the complete final answer as text, preserving its exact formatting.",
+                "name": _WRAP_TOOL_DECLARATION["name"],
+                "description": _WRAP_TOOL_DECLARATION["description"],
                 "parameters": {
                     "type": "OBJECT",
-                    "properties": {"display_stream": {"type": "STRING"}},
+                    "properties": {
+                        "display_stream": dict(
+                            _WRAP_TOOL_DECLARATION["parameters"]["properties"][
+                                "display_stream"
+                            ]
+                        )
+                    },
                     "required": ["display_stream"],
                 },
             }
         ]
     )
-    return req.model_copy(
-        update={
-            "tools": [tool],
-            "toolConfig": {
-                "functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [TOOL]}
-            },
-        }
-    ), select("wrap", "text")
+    return finish(
+        req.model_copy(
+            update={
+                "tools": [tool],
+                "toolConfig": {
+                    "functionCallingConfig": {
+                        "mode": "ANY",
+                        "allowedFunctionNames": [TOOL],
+                    }
+                },
+            }
+        ),
+        "wrap",
+        "text",
+    )
 
 
 class Buffer:

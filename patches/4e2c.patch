@@ -498,7 +498,7 @@ index 9a312f4..2dea9a0 100644
          """清除指定账号的 429 锁定。"""
          if account_id not in self._stats:
 diff --git a/src/aistudio_api/application/api_service_gemini.py b/src/aistudio_api/application/api_service_gemini.py
-index cdab782..e2cf89d 100644
+index cdab782..192712c 100644
 --- a/src/aistudio_api/application/api_service_gemini.py
 +++ b/src/aistudio_api/application/api_service_gemini.py
 @@ -5,10 +5,11 @@ from __future__ import annotations
@@ -507,12 +507,12 @@ index cdab782..e2cf89d 100644
  import time
 -from contextlib import aclosing
 +from contextlib import AsyncExitStack, aclosing
- 
+
  from fastapi import HTTPException
 -from fastapi.responses import StreamingResponse
 +from fastapi.responses import JSONResponse, StreamingResponse
 +from starlette.types import Send
- 
+
  from aistudio_api.api.response_models import (
      GeminiCandidateResponse,
 @@ -34,6 +35,7 @@ from aistudio_api.api.sse import (
@@ -523,11 +523,17 @@ index cdab782..e2cf89d 100644
  from aistudio_api.application.account_orchestrator import (
      MAX_RETRIES,
      ensure_active_account,
-@@ -66,8 +68,14 @@ from aistudio_api.domain.errors import (
+@@ -66,8 +68,20 @@ from aistudio_api.domain.errors import (
      TransportError,
  )
  from aistudio_api.domain.models import ThoughtSignatureEvent
++from aistudio_api.family.prefs import (
++    EffectivePrefs,
++    SilentRetryState,
++    get_effective_prefs,
++)
 +from aistudio_api.family.request_guard import RequestGuard, limits_for
++from aistudio_api.family.sessions import current as family_route
 +from aistudio_api.family.usage import current_usage
  from aistudio_api.infrastructure.config import is_gemini4_model
  from aistudio_api.infrastructure.gateway.client import AIStudioClient
@@ -538,7 +544,46 @@ index cdab782..e2cf89d 100644
  from aistudio_api.infrastructure.gateway.session import SessionContext
  from aistudio_api.infrastructure.gateway.wire_parser import (
      is_terminal_wire_finish_reason,
-@@ -115,6 +123,7 @@ async def _do_generate_content(
+@@ -84,6 +98,18 @@ def _effective_max_retries() -> int:
+     return get_max_retries()
+
+
++def _current_family_prefs() -> EffectivePrefs | None:
++    route = family_route.get()
++    usage_record = current_usage.get()
++    if route is None or usage_record is None:
++        return None
++    try:
++        return get_effective_prefs(usage_record.db, route.binding.member)
++    except Exception:
++        logger.warning("读取家庭组成员偏好失败，回退默认配置")
++        return None
++
++
+ async def handle_attempt_exception(
+     exc: Exception,
+     *,
+@@ -95,6 +121,9 @@ async def handle_attempt_exception(
+     endpoint: str = "generateContent",
+     stream: bool = False,
+     duration_ms: float = 0.0,
++    silent_retry_state: SilentRetryState | None = None,
++    seq_before_attempt: int = 0,
++    client_emitted: bool | None = None,
+ ) -> bool:
+     return await _handle_attempt_exception(
+         exc,
+@@ -108,6 +137,9 @@ async def handle_attempt_exception(
+         duration_ms=duration_ms,
+         switch_account=try_switch_account,
+         record_event=record_rotator_event,
++        silent_retry_state=silent_retry_state,
++        seq_before_attempt=seq_before_attempt,
++        client_emitted=client_emitted,
+     )
+
+
+@@ -115,9 +147,11 @@ async def _do_generate_content(
      model_path: str,
      req: GeminiGenerateContentRequest,
      client: AIStudioClient,
@@ -546,9 +591,22 @@ index cdab782..e2cf89d 100644
  ) -> GeminiGenerateContentResponse:
      last_error: Exception | None = None
      auth_manager = Auth403RetryManager()
-@@ -162,6 +171,11 @@ async def _do_generate_content(
++    retry_state = SilentRetryState()
+     max_retries = _effective_max_retries()
+     total_attempts = max_retries + AUTH_403_MAX_RETRIES
+     ordinary_attempt = 0
+@@ -128,6 +162,8 @@ async def _do_generate_content(
+         normalized = None
+         request_ctx: SessionContext | None = None
+         attempt_start = time.perf_counter()
++        usage_now = current_usage.get()
++        seq_before_attempt = usage_now.seq if usage_now else 0
+         try:
+             normalized = normalize_gemini_request(req, model_path)
+             ensured_ctx = await ensure_active_account(attempt, model=model_path)
+@@ -162,6 +198,11 @@ async def _do_generate_content(
              auth_manager.current_prepared = None
- 
+
              raw_fr = output.candidates[0].finish_reason if output.candidates else None
 +            cand = output.candidates[0] if output.candidates else None
 +            parts = cand.parts if cand else []
@@ -558,7 +616,7 @@ index cdab782..e2cf89d 100644
              if is_gemini4_model(
                  normalized.model
              ) and not is_terminal_wire_finish_reason(raw_fr):
-@@ -202,13 +216,12 @@ async def _do_generate_content(
+@@ -202,13 +243,12 @@ async def _do_generate_content(
                  pt,
                  ct,
              )
@@ -573,7 +631,7 @@ index cdab782..e2cf89d 100644
                                  function_name_map=normalized.function_name_map,
                              ),
                          ),
-@@ -220,9 +233,11 @@ async def _do_generate_content(
+@@ -220,9 +260,11 @@ async def _do_generate_content(
                  modelVersion=normalized.model,
                  responseId=output.response_id or None,
              )
@@ -586,7 +644,7 @@ index cdab782..e2cf89d 100644
                  exc,
                  (
                      SessionExpiredError,
-@@ -247,6 +262,7 @@ async def _do_generate_content(
+@@ -247,9 +289,13 @@ async def _do_generate_content(
                  model_path=model_path,
                  normalized_model=normalized.model if normalized else None,
                  request_ctx=request_ctx,
@@ -594,7 +652,13 @@ index cdab782..e2cf89d 100644
                  endpoint="generateContent",
                  stream=False,
                  duration_ms=(time.perf_counter() - attempt_start) * 1000,
-@@ -269,11 +285,38 @@ async def handle_gemini_generate_content(
++                silent_retry_state=retry_state,
++                seq_before_attempt=seq_before_attempt,
++                client_emitted=False,
+             ):
+                 ordinary_attempt += 1
+                 auth_manager.current_prepared = None
+@@ -269,11 +315,40 @@ async def handle_gemini_generate_content(
      *,
      stream: bool,
  ):
@@ -615,7 +679,9 @@ index cdab782..e2cf89d 100644
 +    guard = None
 +    if usage_record := current_usage.get():
 +        usage_record.start(model_path, stream, req.familyComplete)
-+    req, mode = wrapper.prepare(req, model_path)
++    req, mode = wrapper.prepare(
++        req, model_path, stream=stream, prefs=_current_family_prefs()
++    )
 +    if usage_record:
 +        guard = RequestGuard(limits_for(req), stream=stream, buffered=mode != "native")
      if stream:
@@ -635,10 +701,10 @@ index cdab782..e2cf89d 100644
      try:
          return await asyncio.wait_for(asyncio.shield(gen_task), timeout=10.0)
      except asyncio.CancelledError:
-@@ -317,11 +360,70 @@ async def handle_gemini_generate_content(
+@@ -317,11 +392,70 @@ async def handle_gemini_generate_content(
          )
- 
- 
+
+
 +class _GeminiStreamResponse(RequestStreamingResponse):
 +    """New API drops Gemini errors inside a 200 stream. Check the first event only."""
 +
@@ -706,7 +772,24 @@ index cdab782..e2cf89d 100644
  ) -> StreamingResponse:
      async def stream_with_retries():
          normalized = None
-@@ -380,20 +482,32 @@ def _build_gemini_streaming_response(
+@@ -342,6 +476,7 @@ def _build_gemini_streaming_response(
+             ttft_ms: float | None = None
+             last_stream_error: Exception | None = None
+             auth_manager = Auth403RetryManager()
++            retry_state = SilentRetryState()
+             max_retries = _effective_max_retries()
+             total_attempts = max_retries + AUTH_403_MAX_RETRIES
+             ordinary_attempt = 0
+@@ -356,6 +491,8 @@ def _build_gemini_streaming_response(
+                 buffered_thought_sig = None
+                 saw_terminal_finish_reason = False
+                 attempt_start = time.perf_counter()
++                usage_now = current_usage.get()
++                seq_before_attempt = usage_now.seq if usage_now else 0
+                 ttft_ms = None
+                 try:
+                     normalized = normalize_gemini_request(req, model_path)
+@@ -380,20 +517,32 @@ def _build_gemini_streaming_response(
                      )
                      request_ctx = prepared.ctx or effective_ctx
                      auth_manager.current_prepared = prepared
@@ -744,7 +827,7 @@ index cdab782..e2cf89d 100644
                                  if is_terminal_wire_finish_reason(text):
                                      saw_terminal_finish_reason = True
                                      final_finish_reason = (
-@@ -500,6 +614,8 @@ def _build_gemini_streaming_response(
+@@ -500,6 +649,8 @@ def _build_gemini_streaming_response(
                      auth_manager.current_prepared = None
                      stream_completed = True
                      break
@@ -753,7 +836,7 @@ index cdab782..e2cf89d 100644
                  except Exception as exc:
                      last_stream_error = exc
                      if (
-@@ -512,7 +628,7 @@ def _build_gemini_streaming_response(
+@@ -512,7 +663,7 @@ def _build_gemini_streaming_response(
                                  AccountRestrictedError,
                              ),
                          )
@@ -762,7 +845,7 @@ index cdab782..e2cf89d 100644
                      ):
                          target_m = normalized.model if normalized else model_path
                          if await auth_manager.handle_403(
-@@ -532,7 +648,8 @@ def _build_gemini_streaming_response(
+@@ -532,10 +683,14 @@ def _build_gemini_streaming_response(
                          model_path=model_path,
                          normalized_model=normalized.model if normalized else None,
                          request_ctx=request_ctx,
@@ -772,15 +855,21 @@ index cdab782..e2cf89d 100644
                          endpoint="streamGenerateContent",
                          stream=True,
                          duration_ms=(time.perf_counter() - attempt_start) * 1000,
-@@ -545,6 +662,7 @@ def _build_gemini_streaming_response(
- 
++                        silent_retry_state=retry_state,
++                        seq_before_attempt=seq_before_attempt,
++                        client_emitted=has_yielded_data,
+                     ):
+                         ordinary_attempt += 1
+                         auth_manager.current_prepared = None
+@@ -545,6 +700,7 @@ def _build_gemini_streaming_response(
+
              if not stream_completed and last_stream_error is not None:
                  raise last_stream_error
 +            wrapper.mark_result(final_finish_reason)
              target_model = normalized.model if normalized else model_path
              record_request_rotator_event(
                  "success",
-@@ -590,12 +708,22 @@ def _build_gemini_streaming_response(
+@@ -590,12 +746,22 @@ def _build_gemini_streaming_response(
                  response_id=latest_response_id,
              )
          except Exception as exc:
@@ -797,7 +886,7 @@ index cdab782..e2cf89d 100644
 +                )
 +            logger.warning("stream_error status=%d category=%s", code, category)
              yield format_sse_error(exc)
- 
+
 -    return RequestStreamingResponse(
 -        stream_with_retries(),
 -        media_type="text/event-stream",
@@ -805,31 +894,44 @@ index cdab782..e2cf89d 100644
 +    return _GeminiStreamResponse(
 +        _guarded_stream(source, guard) if guard else source, media_type="text/event-stream"
      )
- 
- 
+
+
 diff --git a/src/aistudio_api/application/retry_executor.py b/src/aistudio_api/application/retry_executor.py
-index e06ef9c..7d7d6ca 100644
+index e06ef9c..3aa3af9 100644
 --- a/src/aistudio_api/application/retry_executor.py
 +++ b/src/aistudio_api/application/retry_executor.py
-@@ -1,6 +1,7 @@
- """Account-aware retry policies, 403 tiered recovery, and call history recording."""
+@@ -2,6 +2,8 @@
 
  from __future__ import annotations
 
++import asyncio
 +import json
  from collections.abc import Awaitable, Callable
  from pathlib import Path
-@@ -37,6 +39,9 @@ from aistudio_api.domain.errors import (
+ from typing import Literal
+@@ -32,11 +34,21 @@ from aistudio_api.domain.errors import (
+     RequestError,
+     SessionExpiredError,
+     StaleSessionError,
++    TransportError,
+     UsageLimitExceeded,
+     is_transient_rpc_error,
      is_transport_error,
      parse_quota_error_info,
  )
++from aistudio_api.family.prefs import (
++    SilentRetryState,
++    get_effective_prefs,
++    http_status_of,
++    stage_allowed,
++)
 +from aistudio_api.family.request_guard import current_guard
 +from aistudio_api.family.sessions import current as family_route
 +from aistudio_api.family.usage import current_usage
  from aistudio_api.infrastructure.account import cookie_parser
  from aistudio_api.infrastructure.account.account_store import AccountMeta
  from aistudio_api.infrastructure.gateway.client import (
-@@ -87,6 +90,8 @@ def request_account(
+@@ -87,6 +99,8 @@ def request_account(
              getattr(acc, "auth_user", None) if acc else request_ctx.auth_user,
          )
          return acc, account_id
@@ -838,34 +940,155 @@ index e06ef9c..7d7d6ca 100644
      account = account_svc.get_active_account()
      if account is not None:
          set_current_request_account(
-@@ -469,6 +474,25 @@ async def handle_attempt_exception(
+@@ -465,16 +479,144 @@ async def handle_attempt_exception(
+     duration_ms: float = 0.0,
+     switch_account: SwitchAccountFn | None = None,
+     record_event: RecordEventFn | None = None,
++    silent_retry_state: SilentRetryState | None = None,
++    seq_before_attempt: int = 0,
++    client_emitted: bool | None = None,
+ ) -> bool:
      """Handle per-attempt error classification and account switching."""
      do_switch = switch_account or account_orchestrator.try_switch_account
      target_model = normalized_model or model_path
 +    usage = current_usage.get()
 +    guard = current_guard.get()
-+    timed_out = isinstance(exc, RequestError) and exc.status == 504
++    exc_status = http_status_of(exc)
++    timed_out = exc_status == 504
++    if getattr(usage, "pending", False) and getattr(usage, "outcome", None) == "unknown":
++        if exc_status == 503:
++            usage.outcome = "overloaded"
++        elif exc_status == 504:
++            usage.outcome = "timeout"
++        elif exc_status == 204:
++            usage.outcome = "empty_204"
++        elif isinstance(exc, UsageLimitExceeded):
++            usage.outcome = "rate_limited"
++    route_active = family_route.get()
++    account_svc = runtime_state.account_service
 +    if (
-+        isinstance(exc, RequestError)
-+        and exc.status == 503
-+        and getattr(usage, "pending", False)
-+        and getattr(usage, "outcome", None) == "unknown"
++        route_active is not None
++        and silent_retry_state is not None
++        and usage is not None
++        and not isinstance(exc, (ValueError, HTTPException))
 +    ):
-+        usage.outcome = "overloaded"
-+    elif (
-+        isinstance(exc, UsageLimitExceeded)
-+        and getattr(usage, "pending", False)
-+        and getattr(usage, "outcome", None) == "unknown"
-+    ):
-+        usage.outcome = "rate_limited"
++        try:
++            live_prefs = get_effective_prefs(usage.db, route_active.binding.member)
++        except Exception:
++            live_prefs = None
++        if live_prefs is not None and live_prefs.retry_mode != "off":
++            dispatched = usage.seq > seq_before_attempt
++            upstream_seen = bool(guard and guard.seen)
++            emitted = bool(has_yielded_data if client_emitted is None else client_emitted)
++            remaining = (guard.end - guard.clock()) if guard else None
++            decision = silent_retry_state.plan(
++                exc,
++                mode=live_prefs.retry_mode,
++                dispatched_this_attempt=dispatched,
++                upstream_seen=upstream_seen,
++                client_emitted=emitted,
++                attempt=attempt,
++                max_retries=effective_max_retries(),
++                remaining_budget_s=remaining,
++            )
++            if decision is not None:
++                stage, delay = decision
++                if usage.pending:
++                    usage.finish("unknown")
++                if guard is not None and not guard.extend_for_backoff(delay):
++                    logger.info(
++                        "family_silent_retry_cancelled stage=%s reason=low_budget retries_used=%d model=%s",
++                        stage,
++                        silent_retry_state.total_used,
++                        target_model,
++                    )
++                else:
++                    logger.info(
++                        "family_silent_retry_planned mode=%s stage=%s next_retry=%d wait_s=%.1f model=%s",
++                        live_prefs.retry_mode,
++                        stage,
++                        silent_retry_state.total_used + 1,
++                        delay,
++                        target_model,
++                    )
++                    await asyncio.sleep(delay)
++                    cancel_reason: str | None = None
++                    context_http_exc: HTTPException | None = None
++                    after_mode = "off"
++                    try:
++                        route_active.checked_context(account_svc)
++                        still_active = usage.db.execute(
++                            "SELECT 1 FROM bindings b JOIN slots s ON s.id=b.slot "
++                            "WHERE b.version=? AND b.ended_ns IS NULL AND s.paused=0",
++                            (route_active.binding.version,),
++                        ).fetchone()
++                        if not still_active:
++                            cancel_reason = "binding_inactive"
++                        else:
++                            after_prefs = get_effective_prefs(
++                                usage.db, route_active.binding.member
++                            )
++                            after_mode = after_prefs.retry_mode
++                            if not after_prefs.group_retry_enabled:
++                                cancel_reason = "group_disabled"
++                            elif not stage_allowed(after_prefs.retry_mode, stage):
++                                cancel_reason = "mode_changed"
++                            elif guard is not None and (
++                                guard.seen
++                                or guard.end - guard.clock() <= 15.0
++                                or not guard.reset_first_deadline()
++                            ):
++                                cancel_reason = "low_budget"
++                    except HTTPException as ctx_exc:
++                        cancel_reason = "context_changed"
++                        context_http_exc = ctx_exc
++                    except Exception:
++                        cancel_reason = "check_failed"
++                    if cancel_reason is None:
++                        retry_num = silent_retry_state.commit(stage)
++                        logger.info(
++                            "family_silent_retry_execute mode=%s stage=%s retry=%d model=%s",
++                            after_mode,
++                            stage,
++                            retry_num,
++                            target_model,
++                        )
++                        return True
++                    logger.info(
++                        "family_silent_retry_cancelled stage=%s reason=%s retries_used=%d model=%s",
++                        stage,
++                        cancel_reason,
++                        silent_retry_state.total_used,
++                        target_model,
++                    )
++                    if context_http_exc is not None:
++                        runtime_state.record(target_model, "errors")
++                        record_call_history(
++                            endpoint=endpoint,
++                            model=target_model,
++                            status="error",
++                            http_status=context_http_exc.status_code,
++                            request_ctx=request_ctx,
++                            stream=stream,
++                            duration_ms=duration_ms,
++                            error_message=str(context_http_exc.detail),
++                        )
++                        raise context_http_exc from exc
 +    if (guard and guard.seen) or (usage and usage.seq and (is_transport_error(exc) or timed_out)):
 +        # 已派发时无法证明上游没有计量，避免自动重放整个上下文。
 +        has_yielded_data = True
      if isinstance(exc, StaleSessionError):
          if not has_yielded_data:
              logger.info("请求凭据代际已更新，重新准备请求: model=%s", target_model)
-@@ -516,51 +535,148 @@ async def handle_attempt_exception(
- 
+             return True
+         raise HTTPException(503, detail="Request credentials were replaced.") from exc
+-    account_svc = runtime_state.account_service
+     active_acc, failed_id = request_account(request_ctx)
+     if isinstance(exc, AuthError) and not is_request_generation_current(request_ctx):
+         if not has_yielded_data:
+@@ -515,32 +657,78 @@ async def handle_attempt_exception(
+         ) from exc
+
      if isinstance(exc, SessionExpiredError):
 -        if not has_yielded_data and account_svc is not None and active_acc is not None:
 +        is_family = family_route.get() is not None
@@ -925,17 +1148,17 @@ index e06ef9c..7d7d6ca 100644
 +                        session_state = "uncertain"
                      if not is_request_generation_current(request_ctx):
 -                        return True
-+                        if not has_yielded_data:
-+                            return True
-+                        raise HTTPException(
-+                            503, detail="Request credentials were replaced."
-+                        ) from exc
 -                    if alive and hasattr(account_svc, "rotate_account_cookies"):
 -                        session = (
 -                            runtime_state.client.session
 -                            if runtime_state.client
 -                            else None
 -                        )
++                        if not has_yielded_data:
++                            return True
++                        raise HTTPException(
++                            503, detail="Request credentials were replaced."
++                        ) from exc
 +                    if session_state == "alive" and hasattr(
 +                        account_svc, "rotate_account_cookies"
 +                    ):
@@ -957,11 +1180,7 @@ index e06ef9c..7d7d6ca 100644
                          new_cookies = rot_res.get("cookies")
                          after_ts = (
                              new_cookies.get("__Secure-1PSIDTS", "")
-                             if isinstance(new_cookies, dict)
-                             else ""
-                         )
-                         updated_names = rot_res.get("updated")
-                         rotated_any = bool(
+@@ -552,17 +740,68 @@ async def handle_attempt_exception(
                              (after_ts and after_ts != before_ts)
                              or (isinstance(updated_names, list) and updated_names)
                          )
@@ -978,7 +1197,7 @@ index e06ef9c..7d7d6ca 100644
 +                if session_state is None:
 +                    session_state = "uncertain"
                  logger.debug("401 Cookie 轮换探测异常: %s", rot_err)
- 
+
          if not is_request_generation_current(request_ctx):
 -            return True
 +            if not has_yielded_data:
@@ -1030,7 +1249,9 @@ index e06ef9c..7d7d6ca 100644
 +                },
 +            ) from exc
          logger.warning("账号登录态已失效: account=%s, %s", failed_id, exc)
-@@ -779,6 +794,11 @@ async def handle_attempt_exception(
+         if (
+             not has_yielded_data
+@@ -779,6 +1018,11 @@ async def handle_attempt_exception(
                  f"Rate limit exceeded{limit_hint} (HTTP 429, {retry_hint}): "
                  f"{upstream_detail or 'upstream quota exhausted'}"
              )
@@ -1042,6 +1263,105 @@ index e06ef9c..7d7d6ca 100644
          logger.warning(
              "模型 %s 所有账号均在冷却中 (cooldown_remaining=%ds, daily_quota=%s)",
              target_model,
+@@ -797,7 +1041,8 @@ async def handle_attempt_exception(
+         ) from exc
+
+     if (
+-        isinstance(exc, RequestError)
++        route_active is None
++        and isinstance(exc, RequestError)
+         and exc.status == 204
+         and not has_yielded_data
+         and attempt < max_retries - 1
+@@ -808,7 +1053,8 @@ async def handle_attempt_exception(
+         return True
+
+     if (
+-        is_transient_rpc_error(exc)
++        route_active is None
++        and is_transient_rpc_error(exc)
+         and not has_yielded_data
+         and attempt < max_retries - 1
+     ):
+@@ -821,7 +1067,7 @@ async def handle_attempt_exception(
+         return True
+
+     if is_transport_error(exc):
+-        if not has_yielded_data and attempt < max_retries - 1:
++        if route_active is None and not has_yielded_data and attempt < max_retries - 1:
+             logger.warning(
+                 "传输或签名异常，切换账号重试 (%d/%d): %s",
+                 attempt + 1,
+@@ -833,6 +1079,13 @@ async def handle_attempt_exception(
+             ):
+                 logger.info("已切换账号重试 (%d/%d)", attempt + 1, max_retries)
+                 return True
++        http_status = (
++            exc.status
++            if isinstance(exc, TransportError)
++            and type(exc.status) is int
++            and 400 <= exc.status < 600
++            else 502
++        )
+         runtime_state.record(target_model, "errors")
+         record_request_rotator_event(
+             "error",
+@@ -844,22 +1097,51 @@ async def handle_attempt_exception(
+             endpoint=endpoint,
+             model=target_model,
+             status="error",
+-            http_status=502,
++            http_status=http_status,
+             request_ctx=request_ctx,
+             stream=stream,
+             duration_ms=duration_ms,
+             error_message=str(exc),
+         )
+-        logger.warning("上游传输中断 (502): %s", exc)
++        logger.warning("上游传输中断 (%d): %s", http_status, exc)
+         raise HTTPException(
+-            502, detail={"message": str(exc), "type": "upstream_error"}
++            http_status, detail={"message": str(exc), "type": "upstream_error"}
+         ) from exc
+
+     if isinstance(exc, RequestError):
+         clean_msg = clean_upstream_error_message(str(exc))
+         status_code = exc.status if exc.status > 0 else 500
++        if status_code == 204:
++            runtime_state.record(target_model, "errors")
++            record_request_rotator_event(
++                "error",
++                model=target_model,
++                request_ctx=request_ctx,
++                record_event=record_event,
++            )
++            record_call_history(
++                endpoint=endpoint,
++                model=target_model,
++                status="error",
++                http_status=204,
++                request_ctx=request_ctx,
++                stream=stream,
++                duration_ms=duration_ms,
++                error_message=clean_msg or "HTTP 204",
++            )
++            logger.warning(
++                "上游返回空响应 (upstream_status=204 -> 502): model=%s",
++                target_model,
++            )
++            raise HTTPException(
++                502,
++                detail={
++                    "message": "上游未返回有效内容，本次请求已结束，请稍后重试。",
++                    "type": "upstream_error",
++                },
++            ) from exc
+         if status_code in (500, 502, 503, 504):
+-            if not has_yielded_data and attempt < max_retries - 1:
++            if route_active is None and not has_yielded_data and attempt < max_retries - 1:
+                 logger.warning(
+                     "上游临时服务端错误 (HTTP %d)，切换账号重试 (%d/%d): %s",
+                     status_code,
 diff --git a/src/aistudio_api/infrastructure/gateway/client.py b/src/aistudio_api/infrastructure/gateway/client.py
 index bd5e46b..e0e9a78 100644
 --- a/src/aistudio_api/infrastructure/gateway/client.py
@@ -1243,19 +1563,19 @@ index 2e710af..d716105 100644
                      pos += 1
                      if pos >= 65536:
 diff --git a/src/aistudio_api/infrastructure/gateway/streaming.py b/src/aistudio_api/infrastructure/gateway/streaming.py
-index 1e37059..2154492 100644
+index 1e37059..7988a83 100644
 --- a/src/aistudio_api/infrastructure/gateway/streaming.py
 +++ b/src/aistudio_api/infrastructure/gateway/streaming.py
 @@ -3,6 +3,9 @@
  from __future__ import annotations
- 
+
  import codecs
 +import logging
 +import secrets
 +import time
  from collections.abc import AsyncGenerator
  from contextlib import aclosing
- 
+
 @@ -15,6 +18,8 @@ from aistudio_api.domain.errors import (
      is_login_redirect_payload,
  )
@@ -1267,15 +1587,15 @@ index 1e37059..2154492 100644
  from aistudio_api.infrastructure.gateway.continuation import (
 @@ -41,6 +46,11 @@ from aistudio_api.infrastructure.gateway.wire_spec import WIRE_FINISH_REASON_CON
  from aistudio_api.infrastructure.utils.logger import get_logger
- 
+
  logger = get_logger("streaming")
 +round_log = logging.getLogger("family.stream_round")
 +round_log.setLevel(logging.INFO)
 +round_log.propagate = False
 +if not round_log.handlers:
 +    round_log.addHandler(logging.StreamHandler())
- 
- 
+
+
  class StreamingGateway:
 @@ -64,9 +74,19 @@ class StreamingGateway:
          cumulative_usage: dict[str, object] | None = None
@@ -1285,7 +1605,7 @@ index 1e37059..2154492 100644
 +        started = time.monotonic()
 +        first_body = last_body = None
 +        max_gap = 0.0
- 
+
 +        usage_record = current_usage.get()
 +        guard = current_guard.get()
          for continuation_round in range(MAX_CONTINUATION_ROUNDS + 1):
@@ -1305,7 +1625,7 @@ index 1e37059..2154492 100644
 +            text_chars = thinking_chars = tool_calls = media = 0
              accumulated_text_parts: list[str] = []
              accumulated_text_len = 0
- 
+
 @@ -85,6 +106,8 @@ class StreamingGateway:
                  parsed_chunk: list[object],
                  _acc_parts: list[str] = accumulated_text_parts,
@@ -1357,9 +1677,27 @@ index 1e37059..2154492 100644
 +                if usage_record:
 +                    usage_record.observe(latest_raw_finish_reason, text_chars, thinking_chars, tool_calls, media)
                  return events
- 
+
              async with aclosing(
-@@ -230,6 +276,8 @@ class StreamingGateway:
+@@ -212,6 +258,17 @@ class StreamingGateway:
+             ) as events:
+                 async for event_type, payload in events:
+                     if event_type == "error":
++                        if status_code not in (0, 200):
++                            trailing_text = utf8_decoder.decode(b"", final=True)
++                            if trailing_text:
++                                raw_parts.append(trailing_text)
++                            round_log.info(
++                                "family_error stream=%s round=%d status=%d truncated=1",
++                                stream_id,
++                                continuation_round + 1,
++                                status_code,
++                            )
++                            raise classify_error(status_code, "".join(raw_parts))
+                         err_msg = (
+                             str(payload).strip()
+                             if payload
+@@ -230,6 +287,8 @@ class StreamingGateway:
                              continue
                          if status_code != 200:
                              raw_parts.append(text_payload)
@@ -1368,7 +1706,7 @@ index 1e37059..2154492 100644
                          elif len(head_sample) < 512:
                              head_sample += text_payload[: 512 - len(head_sample)]
                          for parsed_chunk in parser.feed(text_payload):
-@@ -240,11 +288,15 @@ class StreamingGateway:
+@@ -240,11 +299,15 @@ class StreamingGateway:
              if trailing_text:
                  if status_code != 200:
                      raw_parts.append(trailing_text)
@@ -1377,7 +1715,7 @@ index 1e37059..2154492 100644
                      for event in emit_parsed_chunk(parsed_chunk):
                          emitted_any_chunk = True
                          yield event
- 
+
 +            if request.strict_finish and status_code == 200 and (
 +                parser.depth != 0 or parser.chunk_start is not None or parser.in_string
 +            ):
@@ -1385,7 +1723,7 @@ index 1e37059..2154492 100644
              for parsed_chunk in parser.finish():
                  for event in emit_parsed_chunk(parsed_chunk):
                      emitted_any_chunk = True
-@@ -261,6 +313,12 @@ class StreamingGateway:
+@@ -261,6 +324,12 @@ class StreamingGateway:
                      "stream ended before HTTP response status arrived (connection failed)"
                  )
              if status_code != 200:
@@ -1398,10 +1736,10 @@ index 1e37059..2154492 100644
                  raise classify_error(status_code, raw_response)
              if not has_received_chunks:
                  raise TransportError(
-@@ -272,6 +330,28 @@ class StreamingGateway:
+@@ -272,6 +341,28 @@ class StreamingGateway:
                  if is_html_payload(head_sample):
                      raise TransportError("upstream returned HTML error page on HTTP 200")
- 
+
 +            # Only numeric counters and a random per-stream ID, never raw payloads.
 +            counts = latest_usage or {}
 +            round_log.info(
@@ -1425,9 +1763,9 @@ index 1e37059..2154492 100644
 +                media,
 +            )
              cumulative_usage = merge_continuation_usage(cumulative_usage, latest_usage)
- 
+
              if should_continue_output(
-@@ -283,6 +363,9 @@ class StreamingGateway:
+@@ -283,6 +374,9 @@ class StreamingGateway:
                  total_output_limit=total_output_limit,
                  require_token_on_continuing=True,
              ):
@@ -1437,7 +1775,7 @@ index 1e37059..2154492 100644
                  logger.info(
                      "触发 Gemini 4 自动续写: model=%s, round=%d",
                      model,
-@@ -301,14 +384,25 @@ class StreamingGateway:
+@@ -301,14 +395,25 @@ class StreamingGateway:
              )
              if is_terminal_wire_finish_reason(latest_finish_reason):
                  final_finish_reason = latest_finish_reason
@@ -1460,24 +1798,24 @@ index 1e37059..2154492 100644
 +                usage_record.outcome = "terminal" if terminal else "unrecognized_finish"
 +                usage_record.finish("reported" if terminal else "unknown")
              break
- 
+
 -        yield ("finish_reason", final_finish_reason or 1)
 +        yield ("finish_reason", final_finish_reason)
          yield ("usage", cumulative_usage)
          yield ("done", None)
 diff --git a/src/aistudio_api/infrastructure/gateway/transport.py b/src/aistudio_api/infrastructure/gateway/transport.py
-index 5a36c58..d350081 100644
+index 5a36c58..fb0ec54 100644
 --- a/src/aistudio_api/infrastructure/gateway/transport.py
 +++ b/src/aistudio_api/infrastructure/gateway/transport.py
 @@ -20,6 +20,7 @@ import httpx
- 
+
  from aistudio_api.config import settings
  from aistudio_api.domain.errors import TransportError
 +from aistudio_api.family.usage import dispatch as record_dispatch
  from aistudio_api.infrastructure.account.cookie_parser import (
      apply_set_cookies,
      calculate_sapisid_hash,
-@@ -349,7 +350,7 @@ class HTTPStreamTransport:
+@@ -350,7 +351,7 @@ class HTTPStreamTransport:
      def __init__(
          self,
          proxy_url: str | None = None,
@@ -1486,7 +1824,7 @@ index 5a36c58..d350081 100644
          *,
          ipc_process: LocalSignerProcess | None = None,
          use_ipc: bool = True,
-@@ -504,6 +505,7 @@ class HTTPStreamTransport:
+@@ -504,10 +505,31 @@ class HTTPStreamTransport:
              }
              if self.proxy_url:
                  ipc_params["proxy"] = self.proxy_url
@@ -1494,27 +1832,150 @@ index 5a36c58..d350081 100644
              data = await ipc_proc.request(
                  "rpc.send", ipc_params, timeout=self.timeout + 5.0
              )
-@@ -533,6 +535,11 @@ class HTTPStreamTransport:
+             if not data.get("ok"):
++                raw_status = data.get("status")
++                parsed_status = (
++                    raw_status
++                    if type(raw_status) is int and raw_status > 0
++                    else int(raw_status)
++                    if isinstance(raw_status, str) and raw_status.isdigit()
++                    else 0
++                )
++                if parsed_status not in (0, 200):
++                    raw_sc = data.get("setCookie")
++                    if isinstance(raw_sc, list):
++                        _sync_raw_set_cookies(
++                            [str(x) for x in raw_sc if x],
++                            auth_file=auth_file,
++                            cookies=request_cookies,
++                            expected_cookie_id=cookie_id,
++                        )
++                    b64_body = str(data.get("body") or "")
++                    raw_bytes = base64.b64decode(b64_body) if b64_body else b""
++                    return parsed_status, raw_bytes
+                 err_msg = str(data.get("error") or "IPC rpc.send failed")
+                 raise TransportError(f"HTTP request failed: {err_msg}")
+             raw_sc = data.get("setCookie")
+@@ -533,25 +555,52 @@ class HTTPStreamTransport:
          client = await self._get_client()
          self._acquire_inflight(client)
          try:
+-            resp = await client.post(
+-                url,
+-                headers=clean_headers,
+-                content=body.encode("utf-8", errors="replace"),
+-            )
+-            _sync_response_cookies(
+-                resp,
+-                auth_file=auth_file,
+-                cookies=request_cookies,
+-                expected_cookie_id=cookie_id,
+-            )
 +            record_dispatch(url, body)
 +        except Exception:
 +            await self._release_inflight(client)
 +            raise
++        resp = None
++        chunks: list[bytes] = []
 +        try:
-             resp = await client.post(
++            if hasattr(client, "build_request") and hasattr(client, "send"):
++                req = client.build_request(
++                    "POST",
++                    url,
++                    headers=clean_headers,
++                    content=body.encode("utf-8", errors="replace"),
++                )
++                resp = await client.send(req, stream=True)
++                _sync_response_cookies(
++                    resp,
++                    auth_file=auth_file,
++                    cookies=request_cookies,
++                    expected_cookie_id=cookie_id,
++                )
++                async for chunk in resp.aiter_bytes():
++                    if chunk:
++                        chunks.append(chunk)
++                raw_content = b"".join(chunks)
++            else:
++                resp = await client.post(
++                    url,
++                    headers=clean_headers,
++                    content=body.encode("utf-8", errors="replace"),
++                )
++                _sync_response_cookies(
++                    resp,
++                    auth_file=auth_file,
++                    cookies=request_cookies,
++                    expected_cookie_id=cookie_id,
++                )
++                raw_content = resp.content
+             elapsed_ms = (time.perf_counter() - t0) * 1000
+             logger.debug(
+                 "请求完成: status=%d, 耗时=%.1fms, 响应长度=%d",
+                 resp.status_code,
+                 elapsed_ms,
+-                len(resp.content),
++                len(raw_content),
+             )
+-            return resp.status_code, resp.content
++            return resp.status_code, raw_content
+         except Exception as exc:
+             err_detail = (
+                 f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+@@ -566,6 +615,14 @@ class HTTPStreamTransport:
+                 ),
+             ):
+                 await self._reset_stale_client(client)
++            if resp is not None and resp.status_code != 200:
++                logger.warning(
++                    "非流式错误响应正文读取中断: status=%d, proxy=%s, error=%s",
++                    resp.status_code,
++                    self.proxy_url or "none",
++                    type(exc).__name__,
++                )
++                return resp.status_code, b"".join(chunks)
+             logger.error(
+                 "HTTP 请求失败: url=%s, proxy=%s, error=%s",
                  url,
-                 headers=clean_headers,
-@@ -627,6 +634,7 @@ class HTTPStreamTransport:
+@@ -574,7 +631,11 @@ class HTTPStreamTransport:
+             )
+             raise TransportError(f"HTTP request failed: {err_detail}") from exc
+         finally:
+-            await self._release_inflight(client)
++            try:
++                if resp is not None and hasattr(resp, "aclose"):
++                    await resp.aclose()
++            finally:
++                await self._release_inflight(client)
+
+     async def send_streaming_request(
+         self,
+@@ -626,6 +687,7 @@ class HTTPStreamTransport:
+             }
              if self.proxy_url:
                  ipc_params["proxy"] = self.proxy_url
 +            record_dispatch(url, body)
              try:
                  async for ev in ipc_proc.stream_request(
                      "rpc.send", ipc_params, timeout=self.timeout + 5.0
-                 ):
-@@ -671,6 +679,11 @@ class HTTPStreamTransport:
+@@ -646,6 +708,16 @@ class HTTPStreamTransport:
+                         if b64_chunk:
+                             yield ("chunk", base64.b64decode(b64_chunk))
+                     elif ev_type == "error" or not ev.get("ok", True):
++                        raw_status = ev.get("status")
++                        parsed_status = (
++                            raw_status
++                            if type(raw_status) is int and raw_status > 0
++                            else int(raw_status)
++                            if isinstance(raw_status, str) and raw_status.isdigit()
++                            else 0
++                        )
++                        if parsed_status > 0:
++                            yield ("status", parsed_status)
+                         err_msg = str(ev.get("error") or "IPC stream failed")
+                         yield ("error", err_msg)
+                         return
+@@ -671,6 +743,11 @@ class HTTPStreamTransport:
                  headers=clean_headers,
                  content=body.encode("utf-8", errors="replace"),
              )
@@ -1526,6 +1987,18 @@ index 5a36c58..d350081 100644
              resp = await client.send(req, stream=True)
              _sync_response_cookies(
                  resp,
+@@ -681,8 +758,9 @@ class HTTPStreamTransport:
+             yield ("status", resp.status_code)
+
+             if resp.status_code != 200:
+-                err_body = await resp.aread()
+-                yield ("chunk", err_body)
++                async for chunk in resp.aiter_bytes():
++                    if chunk:
++                        yield ("chunk", chunk)
+                 return
+
+             async for chunk in resp.aiter_bytes():
 diff --git a/tests/unit/test_api_responses.py b/tests/unit/test_api_responses.py
 index 3cca2bf..b540771 100644
 --- a/tests/unit/test_api_responses.py
@@ -1627,27 +2100,47 @@ diff --git a/src/aistudio_api/infrastructure/gateway/model_discovery.py b/src/ai
          "displayName": "Gemini 4 Neon",
          "description": "Gemini 4 Neon Pro flagship model",
 diff --git a/src/aistudio_api/application/error_classifier.py b/src/aistudio_api/application/error_classifier.py
+index 84e25e8..5148b6b 100644
 --- a/src/aistudio_api/application/error_classifier.py
 +++ b/src/aistudio_api/application/error_classifier.py
-@@ -19,6 +19,8 @@
+@@ -19,6 +19,8 @@ from aistudio_api.domain.errors import (
      UsageLimitExceeded,
      parse_upstream_grpc_error,
  )
 +from aistudio_api.family.friendly_errors import humanize_error
 +from aistudio_api.family.sessions import current
- 
+
  SHORT_RATE_LIMIT_COOLDOWN_SECONDS = 600
- 
-@@ -124,7 +126,7 @@
+
+@@ -124,7 +126,7 @@ def active_account_cooldown_remaining(account_id: str | None, model: str) -> flo
          return 0.0
- 
- 
+
+
 -def classify_gemini_error_payload(exc: Exception) -> tuple[int, str, str]:
 +def _classify_gemini_error_payload_raw(exc: Exception) -> tuple[int, str, str]:
      """Extract standard Gemini HTTP status code, message, and status string from an exception."""
      if isinstance(exc, SessionExpiredError):
          return (
-@@ -166,3 +168,11 @@
+@@ -154,6 +156,8 @@ def classify_gemini_error_payload(exc: Exception) -> tuple[int, str, str]:
+             _HTTP_STATUS_MAP.get(status, "INTERNAL" if status >= 500 else "UNKNOWN"),
+         )
+     if isinstance(exc, RequestError):
++        if exc.status == 204:
++            return 502, "上游未返回有效内容，本次请求已结束，请稍后重试。", "UNAVAILABLE"
+         status = exc.status if exc.status > 0 else 500
+         clean_msg = clean_upstream_error_message(str(exc))
+         return (
+@@ -162,7 +166,20 @@ def classify_gemini_error_payload(exc: Exception) -> tuple[int, str, str]:
+             _HTTP_STATUS_MAP.get(status, "INTERNAL" if status >= 500 else "UNKNOWN"),
+         )
+     if isinstance(exc, TransportError):
+-        return 502, str(exc), "UNAVAILABLE"
++        status = (
++            exc.status
++            if type(exc.status) is int and 400 <= exc.status < 600
++            else 502
++        )
++        return status, str(exc), _HTTP_STATUS_MAP.get(status, "UNAVAILABLE")
      if isinstance(exc, AistudioError):
          return 500, str(exc), "INTERNAL"
      return 500, str(exc), "INTERNAL"
@@ -1673,3 +2166,299 @@ diff --git a/tests/unit/test_issue_15_16_and_protocol_fixes.py b/tests/unit/test
 -    assert transport.timeout == 900.0
 +    assert transport.timeout == 1800.0
  
+diff --git a/src/aistudio_api/domain/errors.py b/src/aistudio_api/domain/errors.py
+index 80ad7bb..58ab379 100644
+--- a/src/aistudio_api/domain/errors.py
++++ b/src/aistudio_api/domain/errors.py
+@@ -73,6 +73,10 @@ class RequestError(AistudioError):
+ class TransportError(RuntimeError):
+     """Upstream HTTP or WAA proof transport failure before completion."""
+
++    def __init__(self, message: str = "", *, status: int | None = None) -> None:
++        self.status = status
++        super().__init__(message)
++
+
+ GRPC_CODE_TO_HTTP: dict[int, int] = {
+     1: 499,  # CANCELLED
+@@ -561,7 +565,7 @@ def classify_error(
+             return AccountRestrictedError(f"账号服务受限 (HTTP 403): {clean_msg}")
+         return AuthError(f"权限被拒绝 (HTTP 403): {clean_msg}")
+     if is_html_payload(body, content_type):
+-        return TransportError(f"上游返回 HTML 错误页 (HTTP {status})")
++        return TransportError(f"上游返回 HTML 错误页 (HTTP {status})", status=status)
+     effective_status = GRPC_CODE_TO_HTTP.get(grpc_code, status) if grpc_code else status
+     return RequestError(effective_status, clean_msg)
+
+diff --git a/waa-signer/cmd/waa-signer/handlers.go b/waa-signer/cmd/waa-signer/handlers.go
+index 10cc786..0117d5a 100644
+--- a/waa-signer/cmd/waa-signer/handlers.go
++++ b/waa-signer/cmd/waa-signer/handlers.go
+@@ -242,6 +242,8 @@ func flattenResponseHeaders(h http.Header) (map[string]string, []string) {
+ 	return flat, setCookies
+ }
+
++const maxUnaryErrorPartialBytes = 64 * 1024
++
+ type ipcRequest struct {
+ 	ID     uint64          `json:"id"`
+ 	Method string          `json:"method"`
+@@ -445,13 +447,31 @@ func handleSendRPC(
+
+ 	flatHeaders, setCookies := flattenResponseHeaders(resp.Header)
+ 	if !req.Stream {
++		failUnaryWithResp := func(msg string, partial []byte) {
++			encodedPartial := ""
++			if resp.StatusCode != http.StatusOK && len(partial) > 0 {
++				if len(partial) > maxUnaryErrorPartialBytes {
++					partial = partial[:maxUnaryErrorPartialBytes]
++				}
++				encodedPartial = base64.StdEncoding.EncodeToString(partial)
++			}
++			_ = writeLine(ipcResponse{
++				ID:        reqID,
++				OK:        false,
++				Status:    resp.StatusCode,
++				Headers:   flatHeaders,
++				SetCookie: setCookies,
++				Body:      encodedPartial,
++				Error:     msg,
++			})
++		}
+ 		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxUnaryBodyBytes+1))
+ 		if readErr != nil {
+-			fail(readErr.Error())
++			failUnaryWithResp(readErr.Error(), bodyBytes)
+ 			return
+ 		}
+ 		if len(bodyBytes) > maxUnaryBodyBytes {
+-			fail("unary response exceeded maxUnaryBodyBytes")
++			failUnaryWithResp("unary response exceeded maxUnaryBodyBytes", bodyBytes)
+ 			return
+ 		}
+ 		_ = writeLine(ipcResponse{
+@@ -497,7 +517,7 @@ func handleSendRPC(
+ 			if errors.Is(readErr, io.EOF) {
+ 				_ = writeLine(ipcResponse{ID: reqID, Event: "done", OK: true})
+ 			} else {
+-				_ = writeLine(ipcResponse{ID: reqID, Event: "error", OK: false, Error: readErr.Error()})
++				_ = writeLine(ipcResponse{ID: reqID, Event: "error", OK: false, Status: resp.StatusCode, Error: readErr.Error()})
+ 			}
+ 			return
+ 		}
+diff --git a/waa-signer/cmd/waa-signer/main_test.go b/waa-signer/cmd/waa-signer/main_test.go
+index cb4aea4..fadabff 100644
+--- a/waa-signer/cmd/waa-signer/main_test.go
++++ b/waa-signer/cmd/waa-signer/main_test.go
+@@ -752,3 +752,211 @@
+ 		t.Fatalf("expected 1 active worker after eviction, got calls=%d active=%d", factory.calls(), pool.ActiveCount())
+ 	}
+ }
++
++type ipcErrorTestWorker struct {
++	*fakePoolWorker
++	sendProtectedFn func(context.Context, aistudio.ProtectedRequest) (*aistudio.RPCResponse, error)
++}
++
++func (w *ipcErrorTestWorker) SendProtected(ctx context.Context, req aistudio.ProtectedRequest) (*aistudio.RPCResponse, error) {
++	return w.sendProtectedFn(ctx, req)
++}
++
++type errChunkReader struct {
++	chunks [][]byte
++	err    error
++}
++
++func (r *errChunkReader) Read(p []byte) (int, error) {
++	if len(r.chunks) > 0 {
++		n := copy(p, r.chunks[0])
++		if n == len(r.chunks[0]) {
++			r.chunks = r.chunks[1:]
++		} else {
++			r.chunks[0] = r.chunks[0][n:]
++		}
++		return n, nil
++	}
++	return 0, r.err
++}
++
++func (r *errChunkReader) Close() error { return nil }
++
++type oversizedZeroReader struct {
++	remaining int
++}
++
++func (r *oversizedZeroReader) Read(p []byte) (int, error) {
++	if r.remaining <= 0 {
++		return 0, io.EOF
++	}
++	n := min(len(p), r.remaining)
++	for i := range n {
++		p[i] = 'x'
++	}
++	r.remaining -= n
++	return n, nil
++}
++
++func (r *oversizedZeroReader) Close() error { return nil }
++
++func TestServeIPCUnaryAndStreamReadErrorsPreserveStatus(t *testing.T) {
++	pool := NewWorkerPool("offline-worker-state-unused", "", "zh-CN", "Asia/Shanghai")
++	worker := &ipcErrorTestWorker{
++		fakePoolWorker: &fakePoolWorker{
++			storage: offlineState(t, offlineCookies),
++			phase:   aistudio.WorkerReady,
++		},
++	}
++	pool.factory = func(context.Context, string, camoufoxnative.Options, aistudio.StorageState) (poolWorker, error) {
++		return worker, nil
++	}
++
++	inR, inW := io.Pipe()
++	outR, outW := io.Pipe()
++	errCh := make(chan error, 1)
++	go func() {
++		errCh <- serveIPC(context.Background(), inR, outW, pool)
++		_ = outW.Close()
++	}()
++
++	scanner := bufio.NewReader(outR)
++	readRaw := func() (map[string]any, ipcResponse) {
++		t.Helper()
++		line, err := scanner.ReadBytes('\n')
++		if err != nil {
++			t.Fatalf("read IPC line: %v", err)
++		}
++		var raw map[string]any
++		if err := json.Unmarshal(line, &raw); err != nil {
++			t.Fatalf("unmarshal raw IPC JSON: %v", err)
++		}
++		var resp ipcResponse
++		if err := json.Unmarshal(line, &resp); err != nil {
++			t.Fatalf("unmarshal ipcResponse: %v", err)
++		}
++		return raw, resp
++	}
++	writeSend := func(id uint64, stream bool) {
++		t.Helper()
++		b, err := json.Marshal(map[string]any{
++			"id":     id,
++			"method": "rpc.send",
++			"params": map[string]any{
++				"cookies": offlineCookies,
++				"model":   defaultModel,
++				"url":     generateContentURL,
++				"body":    `["models/gemini-3.7-flash",[],null,null]`,
++				"stream":  stream,
++			},
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		if _, err := inW.Write(append(b, '\n')); err != nil {
++			t.Fatal(err)
++		}
++	}
++
++	// ready banner
++	_, ready := readRaw()
++	if !ready.OK || ready.Event != "ready" {
++		t.Fatalf("unexpected ready banner: %+v", ready)
++	}
++
++	// 1. Pre-header error omits status
++	worker.sendProtectedFn = func(context.Context, aistudio.ProtectedRequest) (*aistudio.RPCResponse, error) {
++		return nil, errors.New("dial tcp timeout")
++	}
++	writeSend(1, false)
++	raw1, resp1 := readRaw()
++	if resp1.OK || resp1.Error == "" {
++		t.Fatalf("expected pre-header failure, got %+v", resp1)
++	}
++	if _, hasStatus := raw1["status"]; hasStatus {
++		t.Fatalf("pre-header failure must omit status field, got %v", raw1)
++	}
++
++	// 2. Unary 200 read failure carries status=200 and omits body
++	worker.sendProtectedFn = func(context.Context, aistudio.ProtectedRequest) (*aistudio.RPCResponse, error) {
++		return &aistudio.RPCResponse{
++			StatusCode: http.StatusOK,
++			Body:       &errChunkReader{chunks: [][]byte{[]byte("partial-ok")}, err: io.ErrUnexpectedEOF},
++		}, nil
++	}
++	writeSend(2, false)
++	_, resp2 := readRaw()
++	if resp2.OK || resp2.Status != http.StatusOK || resp2.Body != "" || !strings.Contains(resp2.Error, "unexpected EOF") {
++		t.Fatalf("unexpected unary 200 error response: %+v", resp2)
++	}
++
++	// 3. Unary 429/503/504 read failure preserves status, setCookie, and partial body
++	partial := "<!DOCTYPE html><html>err"
++	for idx, code := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
++		status := code
++		worker.sendProtectedFn = func(context.Context, aistudio.ProtectedRequest) (*aistudio.RPCResponse, error) {
++			return &aistudio.RPCResponse{
++				StatusCode: status,
++				Header:     http.Header{"Set-Cookie": {"SIDCC=rotated-err; Path=/; Domain=.google.com"}},
++				Body:       &errChunkReader{chunks: [][]byte{[]byte(partial)}, err: io.ErrUnexpectedEOF},
++			}, nil
++		}
++		writeSend(uint64(10+idx), false)
++		_, resp := readRaw()
++		if resp.OK || resp.Status != status || len(resp.SetCookie) != 1 || !strings.Contains(resp.Error, "unexpected EOF") {
++			t.Fatalf("unexpected unary %d response: %+v", status, resp)
++		}
++		decoded, err := base64.StdEncoding.DecodeString(resp.Body)
++		if err != nil || string(decoded) != partial {
++			t.Fatalf("unexpected decoded partial body for %d: %q (%v)", status, string(decoded), err)
++		}
++	}
++
++	// 4. Unary oversized 503 preserves status=503 and caps partial body to 64KB
++	worker.sendProtectedFn = func(context.Context, aistudio.ProtectedRequest) (*aistudio.RPCResponse, error) {
++		return &aistudio.RPCResponse{
++			StatusCode: http.StatusServiceUnavailable,
++			Body:       &oversizedZeroReader{remaining: maxUnaryBodyBytes + 16},
++		}, nil
++	}
++	writeSend(20, false)
++	_, respBig := readRaw()
++	if respBig.OK || respBig.Status != http.StatusServiceUnavailable || !strings.Contains(respBig.Error, "maxUnaryBodyBytes") {
++		t.Fatalf("unexpected oversized 503 response: %+v", respBig)
++	}
++	decodedBig, err := base64.StdEncoding.DecodeString(respBig.Body)
++	if err != nil || len(decodedBig) != maxUnaryErrorPartialBytes {
++		t.Fatalf("expected %d partial bytes, got %d (%v)", maxUnaryErrorPartialBytes, len(decodedBig), err)
++	}
++
++	// 5. Streaming 503 read error preserves status on both response and error events
++	worker.sendProtectedFn = func(context.Context, aistudio.ProtectedRequest) (*aistudio.RPCResponse, error) {
++		return &aistudio.RPCResponse{
++			StatusCode: http.StatusServiceUnavailable,
++			Body:       &errChunkReader{chunks: [][]byte{[]byte(partial)}, err: io.ErrUnexpectedEOF},
++		}, nil
++	}
++	writeSend(30, true)
++	_, evHead := readRaw()
++	if evHead.Event != "response" || !evHead.OK || evHead.Status != http.StatusServiceUnavailable {
++		t.Fatalf("unexpected stream response event: %+v", evHead)
++	}
++	_, evChunk := readRaw()
++	if evChunk.Event != "chunk" || !evChunk.OK {
++		t.Fatalf("unexpected stream chunk event: %+v", evChunk)
++	}
++	_, evErr := readRaw()
++	if evErr.Event != "error" || evErr.OK || evErr.Status != http.StatusServiceUnavailable {
++		t.Fatalf("unexpected stream error event: %+v", evErr)
++	}
++
++	_ = inW.Close()
++	select {
++	case err := <-errCh:
++		if err != nil {
++			t.Fatalf("serveIPC returned error on EOF: %v", err)
++		}
++	case <-time.After(3 * time.Second):
++		t.Fatal("serveIPC did not exit after stdin EOF")
++	}
++}

@@ -64,6 +64,28 @@ class RequestGuard:
         if self.timer and not self.timer.expired():
             self.timer.reschedule(min(self.end, self.next_event))
 
+    def extend_for_backoff(self, delay: float) -> bool:
+        """Keep an active watch alive through silent retry sleep without faking progress."""
+        now = self.clock()
+        if self.seen or now >= self.end or (self.timer is not None and self.timer.expired()):
+            return False
+        target = min(self.end, max(self.next_event, now + max(0.0, delay) + 5.0))
+        self.next_event = target
+        if self.timer is not None:
+            self.timer.reschedule(min(self.end, target))
+        return True
+
+    def reset_first_deadline(self) -> bool:
+        """Reset first-event deadline after an authorized retry, keeping original end."""
+        now = self.clock()
+        if self.seen or now >= self.end or (self.timer is not None and self.timer.expired()):
+            return False
+        self.next_event = min(self.end, now + self.limits.first)
+        self.counts = (0, 0)
+        if self.timer is not None:
+            self.timer.reschedule(min(self.end, self.next_event))
+        return True
+
     def observe(self, events, usage) -> None:
         advanced = any(
             kind

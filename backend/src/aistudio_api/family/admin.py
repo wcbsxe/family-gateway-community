@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .congestion import congestion_snapshot
+from .prefs import get_group_prefs, get_member_prefs, member_prefs_summary
 from .profile import member_names
 from .quota_pools import QuotaPools
 from .usage_summary import ACTIVE_MODELS
@@ -101,8 +102,18 @@ def snapshot(path: Path, rows, accounts, daily):
             row["quota"] = quota_status(
                 db, pools, row["member"], ACTIVE_MODELS, now, tiers, daily
             )
+            row["prefs"] = member_prefs_summary(get_member_prefs(db, row["member"]))
         congestion = congestion_snapshot(db, now, ACTIVE_MODELS)
-    return {"lines": rows, "accounts": accounts, "congestion": congestion}
+        gp = get_group_prefs(db)
+    return {
+        "lines": rows,
+        "accounts": accounts,
+        "congestion": congestion,
+        "group_prefs": {
+            "retry_enabled": gp.retry_enabled,
+            "inject_enabled": gp.inject_enabled,
+        },
+    }
 
 
 async def change(family, slot, cmd, timeout=120):

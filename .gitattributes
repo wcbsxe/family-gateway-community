@@ -1,2 +1,2 @@
 * text=auto eol=lf
-*.patch -text
+*.patch -text whitespace=-space-before-tab

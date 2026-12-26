@@ -40,6 +40,24 @@ function bridge(port,signal,op,group){
   return readLocal(port,path+'/'+slot,headers,signal,JSON.stringify(body));
 }
 const ACTIVE_MODELS=['gemini-helium','gemini-4-carbon','gemini-4-neon','gemini-4-hydrogen','gemini-3.8-flash'];
+const RETRY_MODES=['off','safe','aggressive'];
+const INJECT_POSITIONS=['user_tail','system_suffix','system_prefix'];
+function groupPrefs(raw){
+  if(!raw||typeof raw!=='object'||Array.isArray(raw))return {retry_enabled:true,inject_enabled:true};
+  return {retry_enabled:raw.retry_enabled!==false,inject_enabled:raw.inject_enabled!==false};
+}
+function memberPrefsSummary(raw){
+  if(!raw||typeof raw!=='object'||Array.isArray(raw)){
+    return {retry_mode:'off',inject_enabled:false,inject_position:'user_tail',inject_chars:0,inject_skip_non_stream:true};
+  }
+  return {
+    retry_mode:RETRY_MODES.includes(raw.retry_mode)?raw.retry_mode:'off',
+    inject_enabled:raw.inject_enabled===true,
+    inject_position:INJECT_POSITIONS.includes(raw.inject_position)?raw.inject_position:'user_tail',
+    inject_chars:Number.isSafeInteger(raw.inject_chars)&&raw.inject_chars>=0&&raw.inject_chars<=8000?raw.inject_chars:0,
+    inject_skip_non_stream:raw.inject_skip_non_stream!==false,
+  };
+}
 function health(raw){
   const state=['ok','pending','expired','missing','disabled'].includes(raw?.state)?raw.state:'unknown';
   const cooldowns={};
@@ -87,9 +105,10 @@ async function overview(port,signal,group,expected){
   requireOk(body.allow_shared===testing && body.capacity===cap,'前后端家庭组配置不一致');
   return {admin:true,allow_shared:testing,capacity:body.capacity,paired:!!read('device.json'),
     congestion:congestion(body.congestion),
+    group_prefs:groupPrefs(body.group_prefs),
     accounts:body.accounts.map(({id,tier,ready,enabled,health:raw})=>({id,tier,ready,enabled,health:health(raw)})),
-    lines:body.lines.map(({slot,name,version,account,shared,paused,active,draining,quota})=>
-      ({slot,name,version,account,shared,paused,active,draining,quota}))};
+    lines:body.lines.map(({slot,name,version,account,shared,paused,active,draining,quota,prefs})=>
+      ({slot,name,version,account,shared,paused,active,draining,quota,prefs:memberPrefsSummary(prefs)}))};
 }
 function command(op){
   const group=op.group;
@@ -180,4 +199,4 @@ async function handle(req,res,authPort,port){
     send(403,{error:'验证未完成，请刷新后检查状态'});
   }
 }
-module.exports={handle,overview,health,congestion};
+module.exports={handle,overview,health,congestion,groupPrefs,memberPrefsSummary};

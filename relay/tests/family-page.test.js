@@ -44,7 +44,8 @@ test('隐藏时清空数据并丢弃旧身份的响应',async()=>{
     if(url.includes('refresh'))return {ok:true,json:()=>({success:true,data:{user:{id:2},access_token:'mock'}})};
     return new Promise(resolve=>{finish=resolve});
   };
-  vm.runInNewContext(script,{document,window:document,navigator:{},fetch,AbortController,setTimeout,clearTimeout});
+  const ctx={document,window:document,navigator:{},fetch,AbortController,setTimeout,clearTimeout};
+  vm.runInNewContext(script,ctx);
   const pending=nodes.range.onchange();
   await new Promise(resolve=>setImmediate(resolve));
   document.hidden=true;
@@ -75,6 +76,9 @@ test('快速切换不重复轮换凭据，重新显示时不复用上个账号',
     if(url.includes('refresh')){
       const id=++refresh+1;
       return {ok:true,json:()=>({success:true,data:{access_token:'mock',user:{id}}})};
+    }
+    if(url.includes('/family/api/prefs')){
+      return {ok:true,json:()=>({})};
     }
     if(++queries===3)return {ok:false,status:401};
     return {ok:true,json:()=>({quota:{window:{reset_ms:1},pools:{}},
@@ -298,4 +302,149 @@ test('排队无回执估算在成员与管理员视图分层展示，清晰区�
   const adminText=text(nodes.admin);
   assert.match(adminText,/当前账号有 3 次没有用量回执，其中 2 次按输入估算约 12\.5 万 Token，另 1 次未纳入估算，另有 1 次待确认；扣除估算后保守剩余约 87\.5 万 Token（仍含未估算或待确认消耗，实际剩余可能偏低）。/);
   assert.match(adminText,/3 次没有用量回执（其中 2 次按输入估算约 12\.5 万 Token，另 1 次未纳入估算）/);
+});
+
+test('成员偏好页切号清空全部控件、读取失败禁用保存并支持重读、丢弃迟到 GET 与保护保存期间编辑',async()=>{
+  const events={},nodes={};
+  const node=(tag='')=>({tag,hidden:false,disabled:false,checked:false,style:{},value:'',open:false,children:[],
+    append(n){this.children.push(n);return n},setAttribute(){},replaceChildren(){this.textContent='';this.children=[]}});
+  const document={hidden:false,getElementById:id=>nodes[id]??=node(),createElement:node,addEventListener:(k,f)=>events[k]=f};
+  const deferred=()=>{let resolve,reject;const promise=new Promise((res,rej)=>{resolve=res;reject=rej});return {promise,resolve,reject}};
+  const usageJson=()=>({ok:true,json:()=>({health:{state:'ok',cooldowns:{}},quota:{window:{reset_ms:1},pools:{}},
+    totals:{attempts:0,requests:0,not_sent:0,retries:0,continuations:0,reported:0,unknown:0,pending:0,partial:0,total_tokens:0,input_tokens:0,output_tokens:0,partial_tokens:0,cached_tokens:0,thinking_tokens:0}})});
+
+  let currentUser=2;
+  let prefsGetHandler=async()=>({ok:true,json:()=>({retry_mode:'aggressive',inject_enabled:true,inject_position:'system_prefix',inject_text:'USER_A_SECRET',inject_skip_non_stream:false,group_retry_enabled:true,group_inject_enabled:true})});
+  let prefsPostHandler=async()=>({ok:true,json:()=>({retry_mode:'safe',inject_enabled:true,inject_position:'user_tail',inject_text:'SAVED_NEW',inject_skip_non_stream:true,group_retry_enabled:true,group_inject_enabled:true})});
+  const fetch=async(url,opts={})=>{
+    if(url.includes('refresh'))return {ok:true,json:()=>({success:true,data:{access_token:'tok-'+currentUser,user:{id:currentUser}}})};
+    if(url.startsWith('/family/api/usage'))return usageJson();
+    if(url==='/family/api/prefs'){
+      if(opts.method==='POST')return prefsPostHandler(opts);
+      return prefsGetHandler(opts);
+    }
+    throw new Error('unexpected url: '+url);
+  };
+  const ctx={document,window:document,navigator:{},fetch,AbortController,setTimeout,clearTimeout};
+  vm.runInNewContext(script,ctx);
+  const tick=()=>new Promise(r=>setImmediate(r));
+
+  // Initial state before load is locked
+  assert.equal(nodes.prefSave.disabled,true);
+  assert.equal(nodes.prefClearInject.disabled,true);
+
+  // Load user A prefs
+  await nodes.refresh.onclick();
+  await tick();
+  assert.equal(nodes.prefRetryMode.value,'aggressive');
+  assert.equal(nodes.prefInjectPos.value,'system_prefix');
+  assert.equal(nodes.prefInjectEnabled.checked,true);
+  assert.equal(nodes.prefInjectSkipNonStream.checked,false);
+  assert.equal(nodes.prefInjectText.value,'USER_A_SECRET');
+  assert.equal(nodes.prefSave.disabled,false);
+  assert.equal(nodes.prefReload.hidden,true);
+
+  // Hide page -> switch to user B whose prefs GET returns 503
+  document.hidden=true;events.visibilitychange();
+  assert.equal(nodes.prefRetryMode.value,'off');
+  assert.equal(nodes.prefInjectPos.value,'user_tail');
+  assert.equal(nodes.prefInjectEnabled.checked,false);
+  assert.equal(nodes.prefInjectSkipNonStream.checked,true);
+  assert.equal(nodes.prefInjectText.value,'');
+  assert.equal(nodes.prefInjectCount.textContent,'0 / 8000 字');
+  assert.equal(nodes.prefSave.disabled,true);
+  assert.equal(nodes.prefClearInject.disabled,true);
+
+  currentUser=3;
+  document.hidden=false;
+  prefsGetHandler=async()=>({ok:false,status:503});
+  await nodes.refresh.onclick();
+  await tick();
+  assert.equal(nodes.prefRetryMode.value,'off');
+  assert.equal(nodes.prefInjectText.value,'');
+  assert.equal(nodes.prefSave.disabled,true);
+  assert.equal(nodes.prefClearInject.disabled,true);
+  assert.equal(nodes.prefReload.hidden,false);
+  assert.match(nodes.prefMsg.textContent,/503/);
+
+  // Reload button recovers cleanly
+  prefsGetHandler=async()=>({ok:true,json:()=>({retry_mode:'off',inject_enabled:false,inject_position:'user_tail',inject_text:'',inject_skip_non_stream:true,group_retry_enabled:true,group_inject_enabled:true})});
+  await nodes.prefReload.onclick();
+  await tick();
+  assert.equal(nodes.prefSave.disabled,false);
+  assert.equal(nodes.prefReload.hidden,true);
+
+  // Late GET from an earlier load must not overwrite newer confirmed data
+  const lateGet=deferred();
+  prefsGetHandler=()=>lateGet.promise;
+  await nodes.refresh.onclick();
+  await tick();
+  assert.equal(nodes.prefSave.disabled,true);
+  assert.equal(nodes.prefClearInject.disabled,true);
+  prefsGetHandler=async()=>({ok:true,json:()=>({retry_mode:'safe',inject_enabled:true,inject_position:'user_tail',inject_text:'NEW_FRESH',inject_skip_non_stream:true,group_retry_enabled:true,group_inject_enabled:true})});
+  await nodes.refresh.onclick();
+  await tick();
+  lateGet.resolve({ok:true,json:()=>({retry_mode:'aggressive',inject_enabled:true,inject_position:'system_prefix',inject_text:'STALE_OLD',inject_skip_non_stream:false,group_retry_enabled:true,group_inject_enabled:true})});
+  await tick();
+  assert.equal(nodes.prefRetryMode.value,'safe');
+  assert.equal(nodes.prefInjectText.value,'NEW_FRESH');
+
+  // Same-generation late GET resolving after POST save must not revert form or notice
+  const sameGenLateGet=deferred();
+  prefsGetHandler=()=>sameGenLateGet.promise;
+  const sameGenGetPromise=ctx.loadMemberPrefs(vm.runInNewContext('generation',ctx));
+  // Simulate POST executed in the same generation while the earlier GET is still pending
+  vm.runInNewContext("prefsLoaded=true;prefsState='ready';syncPrefsUi()",ctx);
+  nodes.prefRetryMode.value='aggressive';
+  nodes.prefInjectText.value='POST_SAVED_VALUE';
+  nodes.prefInjectText.oninput();
+  prefsPostHandler=async()=>({ok:true,json:()=>({retry_mode:'aggressive',inject_enabled:true,inject_position:'user_tail',inject_text:'POST_SAVED_VALUE',inject_skip_non_stream:true,group_retry_enabled:true,group_inject_enabled:true})});
+  await nodes.prefSave.onclick();
+  assert.equal(nodes.prefInjectText.value,'POST_SAVED_VALUE');
+  assert.match(nodes.prefMsg.textContent,/已保存/);
+  sameGenLateGet.resolve({ok:true,json:()=>({retry_mode:'off',inject_enabled:false,inject_position:'system_prefix',inject_text:'STALE_SAME_GEN',inject_skip_non_stream:false,group_retry_enabled:true,group_inject_enabled:true})});
+  await sameGenGetPromise;
+  await tick();
+  assert.equal(nodes.prefRetryMode.value,'aggressive');
+  assert.equal(nodes.prefInjectText.value,'POST_SAVED_VALUE');
+  assert.match(nodes.prefMsg.textContent,/已保存/);
+
+  // Edit during in-flight POST keeps newer edits and warns honestly
+  const slowPost=deferred();
+  prefsPostHandler=()=>slowPost.promise;
+  nodes.prefInjectText.value='FIRST_SAVE';
+  nodes.prefInjectText.oninput();
+  const postPromise=nodes.prefSave.onclick();
+  nodes.prefInjectText.value='SECOND_UNSAVED_EDIT';
+  nodes.prefInjectText.oninput();
+  slowPost.resolve({ok:true,json:()=>({retry_mode:'safe',inject_enabled:true,inject_position:'user_tail',inject_text:'FIRST_SAVE',inject_skip_non_stream:true,group_retry_enabled:true,group_inject_enabled:true})});
+  await postPromise;
+  assert.equal(nodes.prefInjectText.value,'SECOND_UNSAVED_EDIT');
+  assert.match(nodes.prefMsg.textContent,/仍有未保存/);
+
+  // Hide while POST is in flight -> old POST finally must not unlock user B's buttons
+  const abandonedPost=deferred();
+  prefsPostHandler=()=>abandonedPost.promise;
+  const abandonedPromise=nodes.prefSave.onclick();
+  document.hidden=true;events.visibilitychange();
+  currentUser=4;
+  document.hidden=false;
+  const slowGetB=deferred();
+  prefsGetHandler=()=>slowGetB.promise;
+  await nodes.refresh.onclick();
+  abandonedPost.resolve({ok:true,json:()=>({retry_mode:'aggressive',inject_enabled:true,inject_position:'system_prefix',inject_text:'LEAKED',inject_skip_non_stream:false,group_retry_enabled:true,group_inject_enabled:true})});
+  await abandonedPromise;
+  assert.equal(nodes.prefSave.disabled,true);
+  assert.equal(nodes.prefInjectText.value,'');
+  slowGetB.resolve({ok:true,json:()=>({retry_mode:'off',inject_enabled:false,inject_position:'user_tail',inject_text:'',inject_skip_non_stream:true,group_retry_enabled:true,group_inject_enabled:true})});
+  await tick();
+  assert.equal(nodes.prefSave.disabled,false);
+  assert.match(nodes.prefInjectHint.textContent,/实际缓存命中以上游回执为准/);
+  assert.match(nodes.prefInjectHint.textContent,/工具回传轮/);
+  assert.match(nodes.prefInjectHint.textContent,/切后台会清空/);
+  const html=fs.readFileSync(require.resolve('../family.html'),'utf8');
+  assert.match(html,/尽量保持前文不变/);
+  assert.match(html,/id="prefReload"/);
+  assert.match(html,/id="prefSave"[^>]*disabled/);
+  assert.match(html,/id="prefClearInject"[^>]*disabled/);
 });
