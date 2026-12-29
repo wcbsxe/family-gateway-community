@@ -943,8 +943,15 @@ export function renderOverview(container, { onRefresh, reloadRegistry, navigate 
   );
 
   // Dual-group comparison + Group feature switches
-  const gp = view.group_prefs || { retry_enabled: true, inject_enabled: true };
+  const gp = view.group_prefs || {
+    retry_enabled: true,
+    inject_enabled: true,
+    first_token_redraw_enabled: true,
+    auto_continue_enabled: true,
+  };
   const rChk = el('input', { type: 'checkbox', checked: gp.retry_enabled !== false });
+  const frChk = el('input', { type: 'checkbox', checked: gp.first_token_redraw_enabled !== false });
+  const acChk = el('input', { type: 'checkbox', checked: gp.auto_continue_enabled !== false });
   const iChk = el('input', { type: 'checkbox', checked: gp.inject_enabled !== false });
   const swMsg = el('small', { className: 'subtle-text', role: 'status' });
   const swBtn = button('保存组开关', {
@@ -954,7 +961,10 @@ export function renderOverview(container, { onRefresh, reloadRegistry, navigate 
       swBtn.disabled = true;
       swMsg.textContent = '保存中…';
       try {
-        await saveGroupPrefs(view.group, rChk.checked, iChk.checked);
+        await saveGroupPrefs(view.group, rChk.checked, iChk.checked, {
+          first_token_redraw_enabled: frChk.checked,
+          auto_continue_enabled: acChk.checked,
+        });
         toast('组功能总开关已保存', 'ok');
         await onRefresh();
       } catch (e) {
@@ -983,6 +993,8 @@ export function renderOverview(container, { onRefresh, reloadRegistry, navigate 
     el('div', { className: 'glass-card card-pad stack-sm' },
       el('h2', { className: 'card-title' }, icon('sparkles', 'sm'), '组功能总开关（免密钥）'),
       el('label', { className: 'check-row' }, rChk, el('span', { text: '允许本组静默重试' })),
+      el('label', { className: 'check-row' }, frChk, el('span', { text: '允许本组慢节点首包重抽（超时未思考自动换节点，最多 2 次）' })),
+      el('label', { className: 'check-row' }, acChk, el('span', { text: '允许本组断流自动续写（长回复中断自动低思考续写与保底提示）' })),
       el('label', { className: 'check-row' }, iChk, el('span', { text: '允许本组提示词注入' })),
       el('div', { className: 'flex-row' }, swBtn, swMsg)
     )

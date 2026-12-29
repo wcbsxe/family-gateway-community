@@ -79,6 +79,8 @@ _NON_RETRYABLE_EXC = (
 class GroupPrefs:
     retry_enabled: bool = True
     inject_enabled: bool = True
+    first_token_redraw_enabled: bool = True
+    auto_continue_enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -88,6 +90,8 @@ class MemberPrefs:
     inject_position: str = "user_tail"
     inject_text: str = ""
     inject_skip_non_stream: bool = True
+    first_token_redraw_enabled: bool = True
+    auto_continue_enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -99,6 +103,10 @@ class EffectivePrefs:
     inject_skip_non_stream: bool
     group_retry_enabled: bool
     group_inject_enabled: bool
+    first_token_redraw_enabled: bool = True
+    auto_continue_enabled: bool = True
+    group_first_token_redraw_enabled: bool = True
+    group_auto_continue_enabled: bool = True
 
 
 def _normalize_inject_text(raw: str) -> str:
@@ -119,42 +127,115 @@ def _has_table(db: sqlite3.Connection, name: str) -> bool:
     return row is not None
 
 
+def _table_columns(db: sqlite3.Connection, name: str) -> set[str]:
+    return {row[1] for row in db.execute(f"PRAGMA table_info({name})").fetchall()}
+
+
 def get_group_prefs(db: sqlite3.Connection) -> GroupPrefs:
     if not _has_table(db, "group_prefs"):
         return GroupPrefs()
+    cols = _table_columns(db, "group_prefs")
+    has_redraw = "first_token_redraw_enabled" in cols
+    has_continue = "auto_continue_enabled" in cols
+    select_cols = ["retry_enabled", "inject_enabled"]
+    if has_redraw:
+        select_cols.append("first_token_redraw_enabled")
+    if has_continue:
+        select_cols.append("auto_continue_enabled")
     row = db.execute(
-        "SELECT retry_enabled, inject_enabled FROM group_prefs WHERE id=1"
+        f"SELECT {', '.join(select_cols)} FROM group_prefs WHERE id=1"
     ).fetchone()
     if not row:
         return GroupPrefs()
-    return GroupPrefs(retry_enabled=bool(row[0]), inject_enabled=bool(row[1]))
+    idx = 2
+    redraw = True
+    if has_redraw:
+        redraw = bool(row[idx])
+        idx += 1
+    auto_cont = True
+    if has_continue:
+        auto_cont = bool(row[idx])
+    return GroupPrefs(
+        retry_enabled=bool(row[0]),
+        inject_enabled=bool(row[1]),
+        first_token_redraw_enabled=redraw,
+        auto_continue_enabled=auto_cont,
+    )
 
 
 def set_group_prefs(
-    db: sqlite3.Connection, *, retry_enabled: bool, inject_enabled: bool
+    db: sqlite3.Connection,
+    *,
+    retry_enabled: bool,
+    inject_enabled: bool,
+    first_token_redraw_enabled: bool | None = None,
+    auto_continue_enabled: bool | None = None,
 ) -> GroupPrefs:
     if type(retry_enabled) is not bool or type(inject_enabled) is not bool:
         raise ValueError("组开关参数无效")
+    if first_token_redraw_enabled is not None and type(first_token_redraw_enabled) is not bool:
+        raise ValueError("组开关参数无效")
+    if auto_continue_enabled is not None and type(auto_continue_enabled) is not bool:
+        raise ValueError("组开关参数无效")
+    current = get_group_prefs(db)
+    eff_redraw = (
+        current.first_token_redraw_enabled
+        if first_token_redraw_enabled is None
+        else first_token_redraw_enabled
+    )
+    eff_continue = (
+        current.auto_continue_enabled
+        if auto_continue_enabled is None
+        else auto_continue_enabled
+    )
     now_ns = time.time_ns()
     with db:
         db.execute(
-            """INSERT INTO group_prefs(id, retry_enabled, inject_enabled, updated_ns)
-            VALUES(1, ?, ?, ?)
+            """INSERT INTO group_prefs(
+                id, retry_enabled, inject_enabled,
+                first_token_redraw_enabled, auto_continue_enabled, updated_ns
+            ) VALUES(1, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 retry_enabled=excluded.retry_enabled,
                 inject_enabled=excluded.inject_enabled,
+                first_token_redraw_enabled=excluded.first_token_redraw_enabled,
+                auto_continue_enabled=excluded.auto_continue_enabled,
                 updated_ns=excluded.updated_ns""",
-            (int(retry_enabled), int(inject_enabled), now_ns),
+            (
+                int(retry_enabled),
+                int(inject_enabled),
+                int(eff_redraw),
+                int(eff_continue),
+                now_ns,
+            ),
         )
-    return GroupPrefs(retry_enabled=retry_enabled, inject_enabled=inject_enabled)
+    return GroupPrefs(
+        retry_enabled=retry_enabled,
+        inject_enabled=inject_enabled,
+        first_token_redraw_enabled=eff_redraw,
+        auto_continue_enabled=eff_continue,
+    )
 
 
 def get_member_prefs(db: sqlite3.Connection, member: int) -> MemberPrefs:
     if not _has_table(db, "member_prefs"):
         return MemberPrefs()
+    cols = _table_columns(db, "member_prefs")
+    has_redraw = "first_token_redraw_enabled" in cols
+    has_continue = "auto_continue_enabled" in cols
+    select_cols = [
+        "retry_mode",
+        "inject_enabled",
+        "inject_position",
+        "inject_text",
+        "inject_skip_non_stream",
+    ]
+    if has_redraw:
+        select_cols.append("first_token_redraw_enabled")
+    if has_continue:
+        select_cols.append("auto_continue_enabled")
     row = db.execute(
-        """SELECT retry_mode, inject_enabled, inject_position, inject_text,
-        inject_skip_non_stream FROM member_prefs WHERE member=?""",
+        f"SELECT {', '.join(select_cols)} FROM member_prefs WHERE member=?",
         (member,),
     ).fetchone()
     if not row:
@@ -162,12 +243,22 @@ def get_member_prefs(db: sqlite3.Connection, member: int) -> MemberPrefs:
     retry_mode = row[0] if row[0] in RETRY_MODES else "off"
     inject_position = row[2] if row[2] in INJECT_POSITIONS else "user_tail"
     inject_text = row[3] if isinstance(row[3], str) else ""
+    idx = 5
+    redraw = True
+    if has_redraw:
+        redraw = bool(row[idx])
+        idx += 1
+    auto_cont = True
+    if has_continue:
+        auto_cont = bool(row[idx])
     return MemberPrefs(
         retry_mode=retry_mode,
         inject_enabled=bool(row[1]),
         inject_position=inject_position,
         inject_text=inject_text,
         inject_skip_non_stream=bool(row[4]),
+        first_token_redraw_enabled=redraw,
+        auto_continue_enabled=auto_cont,
     )
 
 
@@ -180,6 +271,8 @@ def set_member_prefs(
     inject_position: str,
     inject_text: str,
     inject_skip_non_stream: bool,
+    first_token_redraw_enabled: bool | None = None,
+    auto_continue_enabled: bool | None = None,
 ) -> MemberPrefs:
     if retry_mode not in RETRY_MODES:
         raise ValueError("重试档位无效")
@@ -187,22 +280,40 @@ def set_member_prefs(
         raise ValueError("注入位置无效")
     if type(inject_enabled) is not bool or type(inject_skip_non_stream) is not bool:
         raise ValueError("开关参数无效")
+    if first_token_redraw_enabled is not None and type(first_token_redraw_enabled) is not bool:
+        raise ValueError("开关参数无效")
+    if auto_continue_enabled is not None and type(auto_continue_enabled) is not bool:
+        raise ValueError("开关参数无效")
     text = _normalize_inject_text(inject_text)
     if inject_enabled and not text.strip():
         raise ValueError("开启提示词注入前请先填写注入词")
+    current = get_member_prefs(db, member)
+    eff_redraw = (
+        current.first_token_redraw_enabled
+        if first_token_redraw_enabled is None
+        else first_token_redraw_enabled
+    )
+    eff_continue = (
+        current.auto_continue_enabled
+        if auto_continue_enabled is None
+        else auto_continue_enabled
+    )
     now_ns = time.time_ns()
     with db:
         db.execute(
             """INSERT INTO member_prefs(
                 member, retry_mode, inject_enabled, inject_position,
-                inject_text, inject_skip_non_stream, updated_ns
-            ) VALUES(?, ?, ?, ?, ?, ?, ?)
+                inject_text, inject_skip_non_stream,
+                first_token_redraw_enabled, auto_continue_enabled, updated_ns
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(member) DO UPDATE SET
                 retry_mode=excluded.retry_mode,
                 inject_enabled=excluded.inject_enabled,
                 inject_position=excluded.inject_position,
                 inject_text=excluded.inject_text,
                 inject_skip_non_stream=excluded.inject_skip_non_stream,
+                first_token_redraw_enabled=excluded.first_token_redraw_enabled,
+                auto_continue_enabled=excluded.auto_continue_enabled,
                 updated_ns=excluded.updated_ns""",
             (
                 member,
@@ -211,6 +322,8 @@ def set_member_prefs(
                 inject_position,
                 text,
                 int(inject_skip_non_stream),
+                int(eff_redraw),
+                int(eff_continue),
                 now_ns,
             ),
         )
@@ -220,6 +333,8 @@ def set_member_prefs(
         inject_position=inject_position,
         inject_text=text,
         inject_skip_non_stream=inject_skip_non_stream,
+        first_token_redraw_enabled=eff_redraw,
+        auto_continue_enabled=eff_continue,
     )
 
 
@@ -236,6 +351,14 @@ def get_effective_prefs(db: sqlite3.Connection, member: int) -> EffectivePrefs:
         inject_skip_non_stream=mp.inject_skip_non_stream,
         group_retry_enabled=gp.retry_enabled,
         group_inject_enabled=gp.inject_enabled,
+        first_token_redraw_enabled=bool(
+            gp.first_token_redraw_enabled and mp.first_token_redraw_enabled
+        ),
+        auto_continue_enabled=bool(
+            gp.auto_continue_enabled and mp.auto_continue_enabled
+        ),
+        group_first_token_redraw_enabled=gp.first_token_redraw_enabled,
+        group_auto_continue_enabled=gp.auto_continue_enabled,
     )
 
 
@@ -247,6 +370,8 @@ def member_prefs_summary(prefs: MemberPrefs) -> dict[str, object]:
         "inject_position": prefs.inject_position,
         "inject_chars": len(prefs.inject_text),
         "inject_skip_non_stream": prefs.inject_skip_non_stream,
+        "first_token_redraw_enabled": prefs.first_token_redraw_enabled,
+        "auto_continue_enabled": prefs.auto_continue_enabled,
     }
 
 
@@ -259,8 +384,12 @@ def member_prefs_payload(db: sqlite3.Connection, member: int) -> dict[str, objec
         "inject_position": mp.inject_position,
         "inject_text": mp.inject_text,
         "inject_skip_non_stream": mp.inject_skip_non_stream,
+        "first_token_redraw_enabled": mp.first_token_redraw_enabled,
+        "auto_continue_enabled": mp.auto_continue_enabled,
         "group_retry_enabled": gp.retry_enabled,
         "group_inject_enabled": gp.inject_enabled,
+        "group_first_token_redraw_enabled": gp.first_token_redraw_enabled,
+        "group_auto_continue_enabled": gp.auto_continue_enabled,
     }
 
 

@@ -679,7 +679,7 @@ def prepare(
         for c in req.contents
         for p in c.parts
     ):
-        return finish(req, "native", "media_input")
+        return finish(req, "buffer", "media_input")
     if not req.cachedContent and _is_wrap_tool_request(req):
         return finish(req, "wrap", "text")
     if req.tools or req.toolConfig or req.cachedContent:
@@ -689,7 +689,7 @@ def prepare(
         for c in req.contents
         for p in c.parts
     ):
-        return finish(req, "native", "history")
+        return finish(req, "buffer", "history")
     tool = GeminiTool(
         functionDeclarations=[
             {

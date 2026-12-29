@@ -130,12 +130,22 @@ const PRODUCTION_CAPACITIES=[5,6,7,8];
 const RETRY_MODES=['off','safe','aggressive'];
 const INJECT_POSITIONS=['user_tail','system_suffix','system_prefix'];
 function groupPrefs(raw){
-  if(!raw||typeof raw!=='object'||Array.isArray(raw))return {retry_enabled:true,inject_enabled:true};
-  return {retry_enabled:raw.retry_enabled!==false,inject_enabled:raw.inject_enabled!==false};
+  if(!raw||typeof raw!=='object'||Array.isArray(raw)){
+    return {retry_enabled:true,inject_enabled:true,first_token_redraw_enabled:true,auto_continue_enabled:true};
+  }
+  return {
+    retry_enabled:raw.retry_enabled!==false,
+    inject_enabled:raw.inject_enabled!==false,
+    first_token_redraw_enabled:raw.first_token_redraw_enabled!==false,
+    auto_continue_enabled:raw.auto_continue_enabled!==false,
+  };
 }
 function memberPrefsSummary(raw){
   if(!raw||typeof raw!=='object'||Array.isArray(raw)){
-    return {retry_mode:'off',inject_enabled:false,inject_position:'user_tail',inject_chars:0,inject_skip_non_stream:true};
+    return {
+      retry_mode:'off',inject_enabled:false,inject_position:'user_tail',inject_chars:0,inject_skip_non_stream:true,
+      first_token_redraw_enabled:true,auto_continue_enabled:true,
+    };
   }
   return {
     retry_mode:RETRY_MODES.includes(raw.retry_mode)?raw.retry_mode:'off',
@@ -143,6 +153,8 @@ function memberPrefsSummary(raw){
     inject_position:INJECT_POSITIONS.includes(raw.inject_position)?raw.inject_position:'user_tail',
     inject_chars:Number.isSafeInteger(raw.inject_chars)&&raw.inject_chars>=0&&raw.inject_chars<=8000?raw.inject_chars:0,
     inject_skip_non_stream:raw.inject_skip_non_stream!==false,
+    first_token_redraw_enabled:raw.first_token_redraw_enabled!==false,
+    auto_continue_enabled:raw.auto_continue_enabled!==false,
   };
 }
 function health(raw){

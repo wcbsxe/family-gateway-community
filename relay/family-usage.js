@@ -412,6 +412,8 @@ function sanitizeMemberPrefsPayload(body) {
   const gp = device.groupPrefs({
     retry_enabled: body.group_retry_enabled,
     inject_enabled: body.group_inject_enabled,
+    first_token_redraw_enabled: body.group_first_token_redraw_enabled,
+    auto_continue_enabled: body.group_auto_continue_enabled,
   });
   const text = typeof body.inject_text === 'string' ? body.inject_text : '';
   return {
@@ -420,8 +422,12 @@ function sanitizeMemberPrefsPayload(body) {
     inject_position: INJECT_POSITIONS.includes(body.inject_position) ? body.inject_position : 'user_tail',
     inject_text: text.length <= MAX_INJECT_TEXT_CHARS ? text : text.slice(0, MAX_INJECT_TEXT_CHARS),
     inject_skip_non_stream: body.inject_skip_non_stream !== false,
+    first_token_redraw_enabled: body.first_token_redraw_enabled !== false,
+    auto_continue_enabled: body.auto_continue_enabled !== false,
     group_retry_enabled: gp.retry_enabled,
     group_inject_enabled: gp.inject_enabled,
+    group_first_token_redraw_enabled: gp.first_token_redraw_enabled,
+    group_auto_continue_enabled: gp.auto_continue_enabled,
   };
 }
 
@@ -510,13 +516,26 @@ function prefsHandler(authPort, usagePort, key, opts = {}) {
         if (typeof parsed.retry_enabled !== 'boolean' || typeof parsed.inject_enabled !== 'boolean') {
           throw new FamilyError(400, '组开关参数无效');
         }
+        const adminPayload = {retry_enabled: parsed.retry_enabled, inject_enabled: parsed.inject_enabled};
+        if (parsed.first_token_redraw_enabled !== undefined) {
+          if (typeof parsed.first_token_redraw_enabled !== 'boolean') {
+            throw new FamilyError(400, '组开关参数无效');
+          }
+          adminPayload.first_token_redraw_enabled = parsed.first_token_redraw_enabled;
+        }
+        if (parsed.auto_continue_enabled !== undefined) {
+          if (typeof parsed.auto_continue_enabled !== 'boolean') {
+            throw new FamilyError(400, '组开关参数无效');
+          }
+          adminPayload.auto_continue_enabled = parsed.auto_continue_enabled;
+        }
         const target = resolveAdminTarget(targetGroup, usagePort, Boolean(members));
         const {status, body} = await readLocal(
           target.endpoint,
           '/api/family/control/prefs',
           {'x-family-control': target.controlKey, 'content-type': 'application/json'},
           controller.signal,
-          JSON.stringify({retry_enabled: parsed.retry_enabled, inject_enabled: parsed.inject_enabled}),
+          JSON.stringify(adminPayload),
           true
         );
         if (status === 400 || status === 403) {
@@ -534,6 +553,25 @@ function prefsHandler(authPort, usagePort, key, opts = {}) {
       if (typeof parsed.inject_enabled !== 'boolean' || typeof parsed.inject_skip_non_stream !== 'boolean') {
         throw new FamilyError(400, '开关参数无效');
       }
+      const memberBody = {
+        retry_mode: parsed.retry_mode,
+        inject_enabled: parsed.inject_enabled,
+        inject_position: parsed.inject_position,
+        inject_text: parsed.inject_text,
+        inject_skip_non_stream: parsed.inject_skip_non_stream,
+      };
+      if (parsed.first_token_redraw_enabled !== undefined) {
+        if (typeof parsed.first_token_redraw_enabled !== 'boolean') {
+          throw new FamilyError(400, '开关参数无效');
+        }
+        memberBody.first_token_redraw_enabled = parsed.first_token_redraw_enabled;
+      }
+      if (parsed.auto_continue_enabled !== undefined) {
+        if (typeof parsed.auto_continue_enabled !== 'boolean') {
+          throw new FamilyError(400, '开关参数无效');
+        }
+        memberBody.auto_continue_enabled = parsed.auto_continue_enabled;
+      }
       if (typeof parsed.inject_text !== 'string') throw new FamilyError(400, '注入词格式无效');
       if (parsed.inject_text.includes('\0')) throw new FamilyError(400, '注入词不能包含空字符');
       if (parsed.inject_text.length > MAX_INJECT_TEXT_CHARS) {
@@ -543,13 +581,7 @@ function prefsHandler(authPort, usagePort, key, opts = {}) {
         throw new FamilyError(400, '开启提示词注入前请先填写注入词');
       }
       const target = resolveMemberTarget(group, usagePort, key, Boolean(members));
-      const payload = JSON.stringify({
-        retry_mode: parsed.retry_mode,
-        inject_enabled: parsed.inject_enabled,
-        inject_position: parsed.inject_position,
-        inject_text: parsed.inject_text,
-        inject_skip_non_stream: parsed.inject_skip_non_stream,
-      });
+      const payload = JSON.stringify(memberBody);
       const {status, body} = await readLocal(
         target.endpoint,
         '/api/family/me/prefs',

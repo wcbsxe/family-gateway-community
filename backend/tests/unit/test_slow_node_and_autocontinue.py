@@ -58,13 +58,25 @@ def _make_req(
     )
 
 
-def _setup_family_env(tmp_path: Path, *, retry_enabled: bool = True):
+def _setup_family_env(
+    tmp_path: Path,
+    *,
+    retry_enabled: bool = True,
+    first_token_redraw_enabled: bool = True,
+    auto_continue_enabled: bool = True,
+):
     db_path = tmp_path / "family.db"
     db = open_database(db_path)
     bindings = Bindings(db_path)
     bindings.bind(1, 2, "acc_synth", shared=False)
     bindings.pause(1, False)
-    set_group_prefs(db, retry_enabled=retry_enabled, inject_enabled=False)
+    set_group_prefs(
+        db,
+        retry_enabled=retry_enabled,
+        inject_enabled=False,
+        first_token_redraw_enabled=first_token_redraw_enabled,
+        auto_continue_enabled=auto_continue_enabled,
+    )
     version, slot, member, account = db.execute(
         "SELECT version, slot, member, account FROM bindings WHERE ended_ns IS NULL"
     ).fetchone()
@@ -306,7 +318,10 @@ async def test_first_token_timeout_exhausted_returns_504_chinese(tmp_path: Path,
 
 @pytest.mark.asyncio
 async def test_first_token_timeout_no_redraw_when_group_retry_disabled(tmp_path: Path, monkeypatch):
-    db, route, usage, ctx = _setup_family_env(tmp_path, retry_enabled=False)
+    # Legacy retry_enabled=False MUST NOT disable first_token_redraw_enabled=True
+    db, route, usage, ctx = _setup_family_env(
+        tmp_path, retry_enabled=False, first_token_redraw_enabled=True
+    )
     sleeps = _patch_fast_sleep(monkeypatch)
     captured_reqs: list[GeminiGenerateContentRequest] = []
     _patch_runtime(monkeypatch, ctx, captured_reqs)
@@ -319,8 +334,12 @@ async def test_first_token_timeout_no_redraw_when_group_retry_disabled(tmp_path:
             attempt_idx += 1
             usage.round = 1
             usage.dispatch()
-            await asyncio.Event().wait()
-            yield ("body", "never")  # pragma: no cover
+            if attempt_idx == 1:
+                await asyncio.Event().wait()
+            yield ("body", "重试成功输出")
+            yield ("finish_reason", 1)
+            yield ("usage", {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})
+            yield ("done", None)
 
     monkeypatch.setattr(
         api,
@@ -334,17 +353,18 @@ async def test_first_token_timeout_no_redraw_when_group_retry_disabled(tmp_path:
         resp = await api.handle_gemini_generate_content(
             MODEL, _make_req(), FakeClient(), stream=True
         )
-        status, _, err = await _collect_stream_response(resp)
+        status, chunks, err = await _collect_stream_response(resp)
     finally:
         usage.close()
         current_usage.reset(utok)
         family_route.reset(rtok)
         db.close()
 
-    assert status == 504
-    assert attempt_idx == 1
-    assert sleeps == []
-    assert err is not None and "连续 3 次上游排队均未开始思考" in err["error"]["message"]
+    assert err is None
+    assert status == 200
+    assert attempt_idx == 2
+    assert sleeps == [2.0]
+    assert "重试成功输出" in _collect_text(_parse_sse_events(chunks))
 
 
 @pytest.mark.asyncio
@@ -779,3 +799,274 @@ async def test_wrap_mode_media_event_blocks_autocontinue(
     assert call_idx == 1
     assert status == 502
     assert err is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["group", "member"])
+async def test_first_token_redraw_disabled_falls_back_to_legacy_limits_and_honest_msg(
+    tmp_path: Path, monkeypatch, scope: str
+):
+    from aistudio_api.family.prefs import set_member_prefs
+
+    db, route, usage, ctx = _setup_family_env(
+        tmp_path,
+        retry_enabled=True,
+        first_token_redraw_enabled=(scope != "group"),
+        auto_continue_enabled=True,
+    )
+    if scope == "member":
+        set_member_prefs(
+            db,
+            2,
+            retry_mode="off",
+            inject_enabled=False,
+            inject_position="user_tail",
+            inject_text="",
+            inject_skip_non_stream=True,
+            first_token_redraw_enabled=False,
+            auto_continue_enabled=True,
+        )
+    sleeps = _patch_fast_sleep(monkeypatch)
+    captured_reqs: list[GeminiGenerateContentRequest] = []
+    _patch_runtime(monkeypatch, ctx, captured_reqs)
+
+    seen_model_args: list[str | None] = []
+
+    def spy_limits(req, model=None):
+        seen_model_args.append(model)
+        return Limits(0.05, 1.0, 30.0, post_first_buffered=2.0)
+
+    monkeypatch.setattr(api, "limits_for", spy_limits)
+
+    attempt_idx = 0
+
+    class FakeClient:
+        async def stream_generate_content(self, *, model: str, prepared):
+            nonlocal attempt_idx
+            attempt_idx += 1
+            usage.round = 1
+            usage.dispatch()
+            await asyncio.Event().wait()
+            yield ("body", "never")  # pragma: no cover
+
+    rtok = family_route.set(route)
+    utok = current_usage.set(usage)
+    try:
+        resp = await api.handle_gemini_generate_content(
+            MODEL, _make_req(), FakeClient(), stream=True
+        )
+        status, _, err = await _collect_stream_response(resp)
+    finally:
+        usage.close()
+        current_usage.reset(utok)
+        family_route.reset(rtok)
+        db.close()
+
+    assert seen_model_args == [None]
+    assert status == 504
+    assert attempt_idx == 1
+    assert sleeps == []
+    assert err is not None
+    assert "连续 3 次" not in err["error"]["message"]
+    assert "已停止本次等待" in err["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_native_round2_timeout_autocontinues_with_round1_usage(
+    tmp_path: Path, monkeypatch
+):
+    from fastapi import HTTPException
+
+    db, route, usage, ctx = _setup_family_env(tmp_path, auto_continue_enabled=True)
+    captured_reqs: list[GeminiGenerateContentRequest] = []
+    _patch_runtime(monkeypatch, ctx, captured_reqs)
+
+    call_idx = 0
+
+    class FakeClient:
+        async def stream_generate_content(self, *, model: str, prepared):
+            nonlocal call_idx
+            call_idx += 1
+            usage.round = 1
+            usage.dispatch()
+            if call_idx == 1:
+                yield ("body", LONG_PART_A)
+                yield (
+                    "usage",
+                    {"prompt_tokens": 700000, "completion_tokens": 32768, "total_tokens": 732768},
+                )
+                # Simulate native Round 2 idle 504 after Round 1 already emitted content
+                raise HTTPException(504, "模型长时间没有新的生成进展，已停止本次请求。")
+            yield ("body", LONG_PART_B_OVERLAP)
+            yield ("finish_reason", 1)
+            yield (
+                "usage",
+                {"prompt_tokens": 733000, "completion_tokens": 500, "total_tokens": 733500},
+            )
+            yield ("done", None)
+
+    rtok = family_route.set(route)
+    utok = current_usage.set(usage)
+    try:
+        resp = await api.handle_gemini_generate_content(
+            MODEL, _make_req(complete=False, thinking_level="HIGH"), FakeClient(), stream=True
+        )
+        status, chunks, err = await _collect_stream_response(resp)
+    finally:
+        usage.close()
+        current_usage.reset(utok)
+        family_route.reset(rtok)
+        db.close()
+
+    assert err is None
+    assert status == 200
+    assert call_idx == 2
+    assert captured_reqs[1].generationConfig.thinkingConfig == {"thinkingLevel": "LOW"}
+    events = _parse_sse_events(chunks)
+    full_text = _collect_text(events)
+    assert full_text.count("尾句锚点在这里结束。") == 1
+    assert "无缝续写的新内容" in full_text
+    assert events[-1]["usageMetadata"]["promptTokenCount"] == 1433000
+
+
+@pytest.mark.asyncio
+async def test_native_round2_timeout_falls_back_to_partial_notice_when_budget_low(
+    tmp_path: Path, monkeypatch
+):
+    from fastapi import HTTPException
+
+    db, route, usage, ctx = _setup_family_env(tmp_path, auto_continue_enabled=True)
+    captured_reqs: list[GeminiGenerateContentRequest] = []
+    _patch_runtime(monkeypatch, ctx, captured_reqs)
+
+    monkeypatch.setattr(
+        api,
+        "limits_for",
+        lambda req, model=None: Limits(10.0, 10.0, 60.0, post_first_buffered=10.0),
+    )
+
+    class FakeClient:
+        async def stream_generate_content(self, *, model: str, prepared):
+            usage.round = 1
+            usage.dispatch()
+            yield ("body", LONG_PART_A)
+            yield (
+                "usage",
+                {"prompt_tokens": 743503, "completion_tokens": 32768, "total_tokens": 776271},
+            )
+            raise HTTPException(504, "模型长时间没有新的生成进展，已停止本次请求。")
+
+    rtok = family_route.set(route)
+    utok = current_usage.set(usage)
+    try:
+        resp = await api.handle_gemini_generate_content(
+            MODEL, _make_req(complete=False, thinking_level="HIGH"), FakeClient(), stream=True
+        )
+        status, chunks, err = await _collect_stream_response(resp)
+    finally:
+        usage.close()
+        current_usage.reset(utok)
+        family_route.reset(rtok)
+        db.close()
+
+    assert err is None
+    assert status == 200
+    events = _parse_sse_events(chunks)
+    assert wrapper.PARTIAL_DELIVERY_NOTICE.strip() in _collect_text(events)
+    assert events[-1]["usageMetadata"]["promptTokenCount"] == 743503
+    assert events[-1]["candidates"][0]["finishReason"] == "MAX_TOKENS"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["group", "member"])
+async def test_auto_continue_disabled_skips_continue_and_partial_notice(
+    tmp_path: Path, monkeypatch, scope: str
+):
+    from fastapi import HTTPException
+    from aistudio_api.family.prefs import set_member_prefs
+
+    db, route, usage, ctx = _setup_family_env(
+        tmp_path, auto_continue_enabled=(scope != "group")
+    )
+    if scope == "member":
+        set_member_prefs(
+            db,
+            2,
+            retry_mode="off",
+            inject_enabled=False,
+            inject_position="user_tail",
+            inject_text="",
+            inject_skip_non_stream=True,
+            first_token_redraw_enabled=True,
+            auto_continue_enabled=False,
+        )
+    captured_reqs: list[GeminiGenerateContentRequest] = []
+    _patch_runtime(monkeypatch, ctx, captured_reqs)
+
+    call_idx = 0
+
+    class FakeClient:
+        async def stream_generate_content(self, *, model: str, prepared):
+            nonlocal call_idx
+            call_idx += 1
+            usage.round = 1
+            usage.dispatch()
+            yield ("body", LONG_PART_A)
+            raise HTTPException(504, "模型长时间没有新的生成进展，已停止本次请求。")
+
+    rtok = family_route.set(route)
+    utok = current_usage.set(usage)
+    try:
+        resp = await api.handle_gemini_generate_content(
+            MODEL, _make_req(complete=False, thinking_level="HIGH"), FakeClient(), stream=True
+        )
+        status, chunks, _ = await _collect_stream_response(resp)
+    finally:
+        usage.close()
+        current_usage.reset(utok)
+        family_route.reset(rtok)
+        db.close()
+
+    assert status == 200
+    assert call_idx == 1
+    raw = "".join(chunks)
+    assert wrapper.PARTIAL_DELIVERY_NOTICE.strip() not in raw
+    assert '"code":504' in raw or '"code": 504' in raw
+
+
+@pytest.mark.asyncio
+async def test_auto_continue_disabled_skips_eof_continuation(
+    tmp_path: Path, monkeypatch
+):
+    db, route, usage, ctx = _setup_family_env(tmp_path, auto_continue_enabled=False)
+    captured_reqs: list[GeminiGenerateContentRequest] = []
+    _patch_runtime(monkeypatch, ctx, captured_reqs)
+
+    call_idx = 0
+
+    class FakeClient:
+        async def stream_generate_content(self, *, model: str, prepared):
+            nonlocal call_idx
+            call_idx += 1
+            usage.round = 1
+            usage.dispatch()
+            yield ("body", LONG_PART_A)
+            raise TransportError("stream ended before EOF")
+
+    rtok = family_route.set(route)
+    utok = current_usage.set(usage)
+    try:
+        resp = await api.handle_gemini_generate_content(
+            MODEL, _make_req(complete=False, thinking_level="HIGH"), FakeClient(), stream=True
+        )
+        status, chunks, _ = await _collect_stream_response(resp)
+    finally:
+        usage.close()
+        current_usage.reset(utok)
+        family_route.reset(rtok)
+        db.close()
+
+    assert status == 200
+    assert call_idx == 1
+    raw = "".join(chunks)
+    assert wrapper.PARTIAL_DELIVERY_NOTICE.strip() not in raw

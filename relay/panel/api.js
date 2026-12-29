@@ -1804,10 +1804,19 @@ export async function savePrefs(payload, signal) {
   }, false);
 }
 
-export async function saveGroupPrefs(group, retry_enabled, inject_enabled) {
+export async function saveGroupPrefs(group, retry_enabled, inject_enabled, extra = {}) {
+  const body = { ...(group ? { group } : {}), retry_enabled, inject_enabled };
+  if (extra && typeof extra === 'object') {
+    if (typeof extra.first_token_redraw_enabled === 'boolean') {
+      body.first_token_redraw_enabled = extra.first_token_redraw_enabled;
+    }
+    if (typeof extra.auto_continue_enabled === 'boolean') {
+      body.auto_continue_enabled = extra.auto_continue_enabled;
+    }
+  }
   return requestJson('/family/api/prefs', {
     method: 'POST',
-    body: { ...(group ? { group } : {}), retry_enabled, inject_enabled },
+    body,
   }, true);
 }
 

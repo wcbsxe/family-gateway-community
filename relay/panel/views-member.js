@@ -26,7 +26,7 @@ const getEl = (id) => (typeof document !== 'undefined' ? document.getElementById
 
 export function syncPrefsUi() {
   const controlsLocked = state.prefsState !== 'ready' && state.prefsState !== 'saving';
-  for (const id of ['prefRetryMode', 'prefInjectEnabled', 'prefInjectPos', 'prefInjectSkipNonStream', 'prefInjectText']) {
+  for (const id of ['prefRetryMode', 'prefFirstRedrawEnabled', 'prefAutoContinueEnabled', 'prefInjectEnabled', 'prefInjectPos', 'prefInjectSkipNonStream', 'prefInjectText']) {
     const node = getEl(id);
     if (node) node.disabled = controlsLocked;
   }
@@ -45,6 +45,8 @@ export function syncPrefsUi() {
 export function updatePrefsHints() {
   const modeEl = getEl('prefRetryMode');
   const hintEl = getEl('prefRetryHint');
+  const frHint = getEl('prefFirstRedrawHint');
+  const acHint = getEl('prefAutoContinueHint');
   const injHint = getEl('prefInjectHint');
   const txtEl = getEl('prefInjectText');
   const cntEl = getEl('prefInjectCount');
@@ -65,6 +67,18 @@ export function updatePrefsHints() {
       hintEl.textContent = '遇错立即返回前端，不做额外静默重试（不影响凭据自动轮换恢复）。';
     }
   }
+  if (frHint) {
+    frHint.className = state.groupPrefs.first_token_redraw_enabled !== false ? 'subtle-text' : 'warn-text';
+    frHint.textContent = state.groupPrefs.first_token_redraw_enabled !== false
+      ? '默认开启。超时未开始思考时自动放弃慢节点并重抽（最多 2 次）；关闭后恢复长首包等待且不重抽。'
+      : '管理员当前已关闭本组慢节点首包重抽总开关，保存后待管理员重新开启才会生效。';
+  }
+  if (acHint) {
+    acHint.className = state.groupPrefs.auto_continue_enabled !== false ? 'subtle-text' : 'warn-text';
+    acHint.textContent = state.groupPrefs.auto_continue_enabled !== false
+      ? '默认开启。纯文本长回复若中途断流或续写超时，会在内存中自动降为低思考续写（最多 2 次）并保底交付。'
+      : '管理员当前已关闭本组断流自动续写总开关，保存后待管理员重新开启才会生效。';
+  }
   if (injHint) {
     injHint.className = state.groupPrefs.inject_enabled ? 'subtle-text' : 'warn-text';
     injHint.textContent = state.groupPrefs.inject_enabled
@@ -79,6 +93,8 @@ export function updatePrefsHints() {
 export function resetMemberPrefs() {
   abortPrefsRequests();
   const modeEl = getEl('prefRetryMode');
+  const frChk = getEl('prefFirstRedrawEnabled');
+  const acChk = getEl('prefAutoContinueEnabled');
   const injChk = getEl('prefInjectEnabled');
   const posEl = getEl('prefInjectPos');
   const skipEl = getEl('prefInjectSkipNonStream');
@@ -86,6 +102,8 @@ export function resetMemberPrefs() {
   const msgEl = getEl('prefMsg');
   const boxEl = getEl('prefsBox');
   if (modeEl) modeEl.value = 'off';
+  if (frChk) frChk.checked = true;
+  if (acChk) acChk.checked = true;
   if (injChk) injChk.checked = false;
   if (posEl) posEl.value = 'user_tail';
   if (skipEl) skipEl.checked = true;
@@ -101,13 +119,19 @@ export function applyMemberPrefs(p) {
   state.groupPrefs = {
     retry_enabled: p.group_retry_enabled !== false,
     inject_enabled: p.group_inject_enabled !== false,
+    first_token_redraw_enabled: p.group_first_token_redraw_enabled !== false,
+    auto_continue_enabled: p.group_auto_continue_enabled !== false,
   };
   const modeEl = getEl('prefRetryMode');
+  const frChk = getEl('prefFirstRedrawEnabled');
+  const acChk = getEl('prefAutoContinueEnabled');
   const injChk = getEl('prefInjectEnabled');
   const posEl = getEl('prefInjectPos');
   const skipEl = getEl('prefInjectSkipNonStream');
   const txtEl = getEl('prefInjectText');
   if (modeEl) modeEl.value = RETRY_LABELS[p.retry_mode] ? p.retry_mode : 'off';
+  if (frChk) frChk.checked = p.first_token_redraw_enabled !== false;
+  if (acChk) acChk.checked = p.auto_continue_enabled !== false;
   if (injChk) injChk.checked = p.inject_enabled === true;
   if (posEl) posEl.value = POS_LABELS[p.inject_position] ? p.inject_position : 'user_tail';
   if (skipEl) skipEl.checked = p.inject_skip_non_stream !== false;
@@ -173,6 +197,8 @@ export async function saveMemberPrefs(clearInject = false) {
   }
   const payload = {
     retry_mode: getEl('prefRetryMode')?.value || 'off',
+    first_token_redraw_enabled: getEl('prefFirstRedrawEnabled')?.checked !== false,
+    auto_continue_enabled: getEl('prefAutoContinueEnabled')?.checked !== false,
     inject_enabled: Boolean(getEl('prefInjectEnabled')?.checked),
     inject_position: getEl('prefInjectPos')?.value || 'user_tail',
     inject_text: getEl('prefInjectText')?.value || '',
@@ -200,6 +226,8 @@ export async function saveMemberPrefs(clearInject = false) {
       state.groupPrefs = {
         retry_enabled: result.group_retry_enabled !== false,
         inject_enabled: result.group_inject_enabled !== false,
+        first_token_redraw_enabled: result.group_first_token_redraw_enabled !== false,
+        auto_continue_enabled: result.group_auto_continue_enabled !== false,
       };
       updatePrefsHints();
       if (msg) msg.textContent = '上一次保存已完成，当前表单仍有未保存的修改，请再次点击“保存偏好”。';
@@ -512,6 +540,10 @@ export function renderMemberPortal(root, { data, user, onRefresh, onToggleTheme,
     el('option', { value: 'aggressive', text: '强力（含 503 拥挤退避重试）' })
   );
   const prefRetryHint = el('small', { id: 'prefRetryHint', className: 'subtle-text' });
+  const prefFirstRedrawEnabled = el('input', { id: 'prefFirstRedrawEnabled', type: 'checkbox', checked: true, onchange: onPrefsEdit });
+  const prefFirstRedrawHint = el('small', { id: 'prefFirstRedrawHint', className: 'subtle-text' });
+  const prefAutoContinueEnabled = el('input', { id: 'prefAutoContinueEnabled', type: 'checkbox', checked: true, onchange: onPrefsEdit });
+  const prefAutoContinueHint = el('small', { id: 'prefAutoContinueHint', className: 'subtle-text' });
   const prefInjectEnabled = el('input', { id: 'prefInjectEnabled', type: 'checkbox', onchange: onPrefsEdit });
   const prefInjectHint = el('small', { id: 'prefInjectHint', className: 'subtle-text' });
   const prefInjectPos = el('select', { id: 'prefInjectPos', className: 'select', onchange: onPrefsEdit },
@@ -542,6 +574,10 @@ export function renderMemberPortal(root, { data, user, onRefresh, onToggleTheme,
     el('div', { className: 'prefs-body' },
       el('label', { className: 'field' }, el('span', { className: 'field-label', text: '静默重试' }), prefRetryMode),
       prefRetryHint,
+      el('label', { className: 'check-row' }, prefFirstRedrawEnabled, el('span', { text: '慢节点首包超时自动重抽（超时未开始思考自动换节点，最多 2 次）' })),
+      prefFirstRedrawHint,
+      el('label', { className: 'check-row' }, prefAutoContinueEnabled, el('span', { text: '长回复断流自动续写（内存中降为低思考续写与保底提示）' })),
+      prefAutoContinueHint,
       el('label', { className: 'check-row' }, prefInjectEnabled, el('span', { text: '启用自定义提示词注入' })),
       prefInjectHint,
       el('label', { className: 'field' }, el('span', { className: 'field-label', text: '注入位置' }), prefInjectPos),

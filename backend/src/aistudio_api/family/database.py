@@ -126,6 +126,8 @@ def open_database(path: Path) -> sqlite3.Connection:
             id INTEGER PRIMARY KEY CHECK(id=1),
             retry_enabled INTEGER NOT NULL DEFAULT 1 CHECK(retry_enabled IN (0,1)),
             inject_enabled INTEGER NOT NULL DEFAULT 1 CHECK(inject_enabled IN (0,1)),
+            first_token_redraw_enabled INTEGER NOT NULL DEFAULT 1 CHECK(first_token_redraw_enabled IN (0,1)),
+            auto_continue_enabled INTEGER NOT NULL DEFAULT 1 CHECK(auto_continue_enabled IN (0,1)),
             updated_ns INTEGER NOT NULL DEFAULT 0
         );
         INSERT OR IGNORE INTO group_prefs(id,retry_enabled,inject_enabled,updated_ns) VALUES(1,1,1,0);
@@ -136,6 +138,8 @@ def open_database(path: Path) -> sqlite3.Connection:
             inject_position TEXT NOT NULL DEFAULT 'user_tail' CHECK(inject_position IN ('user_tail','system_suffix','system_prefix')),
             inject_text TEXT NOT NULL DEFAULT '',
             inject_skip_non_stream INTEGER NOT NULL DEFAULT 1 CHECK(inject_skip_non_stream IN (0,1)),
+            first_token_redraw_enabled INTEGER NOT NULL DEFAULT 1 CHECK(first_token_redraw_enabled IN (0,1)),
+            auto_continue_enabled INTEGER NOT NULL DEFAULT 1 CHECK(auto_continue_enabled IN (0,1)),
             updated_ns INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS admin_audit_log (
@@ -217,6 +221,19 @@ def open_database(path: Path) -> sqlite3.Connection:
         node_cols = {row[1] for row in db.execute("PRAGMA table_info(infra_nodes)")}
         if "provider_url" not in node_cols:
             db.execute("ALTER TABLE infra_nodes ADD COLUMN provider_url TEXT NOT NULL DEFAULT ''")
+        # Idempotent additive migrations for slow-node redraw and auto-continue toggles.
+        for tbl in ("group_prefs", "member_prefs"):
+            tbl_cols = {row[1] for row in db.execute(f"PRAGMA table_info({tbl})")}
+            if "first_token_redraw_enabled" not in tbl_cols:
+                db.execute(
+                    f"ALTER TABLE {tbl} ADD COLUMN first_token_redraw_enabled "
+                    "INTEGER NOT NULL DEFAULT 1 CHECK(first_token_redraw_enabled IN (0,1))"
+                )
+            if "auto_continue_enabled" not in tbl_cols:
+                db.execute(
+                    f"ALTER TABLE {tbl} ADD COLUMN auto_continue_enabled "
+                    "INTEGER NOT NULL DEFAULT 1 CHECK(auto_continue_enabled IN (0,1))"
+                )
         db.executemany("INSERT OR IGNORE INTO slots(id) VALUES(?)", [(i,) for i in range(1, size + 1)])
         if not lab:
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS exclusive_account "

@@ -23,7 +23,23 @@ test('device prefs sanitizers strip unknown fields and never expose inject_text'
   assert.deepEqual(device.groupPrefs({retry_enabled: false, inject_enabled: true, extra: 1}), {
     retry_enabled: false,
     inject_enabled: true,
+    first_token_redraw_enabled: true,
+    auto_continue_enabled: true,
   });
+  assert.deepEqual(
+    device.groupPrefs({
+      retry_enabled: true,
+      inject_enabled: false,
+      first_token_redraw_enabled: false,
+      auto_continue_enabled: false,
+    }),
+    {
+      retry_enabled: true,
+      inject_enabled: false,
+      first_token_redraw_enabled: false,
+      auto_continue_enabled: false,
+    }
+  );
   assert.deepEqual(
     device.memberPrefsSummary({
       retry_mode: 'aggressive',
@@ -31,6 +47,8 @@ test('device prefs sanitizers strip unknown fields and never expose inject_text'
       inject_position: 'system_suffix',
       inject_chars: 120,
       inject_skip_non_stream: false,
+      first_token_redraw_enabled: false,
+      auto_continue_enabled: true,
       inject_text: 'TOP_SECRET',
     }),
     {
@@ -39,6 +57,8 @@ test('device prefs sanitizers strip unknown fields and never expose inject_text'
       inject_position: 'system_suffix',
       inject_chars: 120,
       inject_skip_non_stream: false,
+      first_token_redraw_enabled: false,
+      auto_continue_enabled: true,
     }
   );
   assert.deepEqual(device.memberPrefsSummary({retry_mode: 'bad', inject_chars: -1}), {
@@ -47,6 +67,8 @@ test('device prefs sanitizers strip unknown fields and never expose inject_text'
     inject_position: 'user_tail',
     inject_chars: 0,
     inject_skip_non_stream: true,
+    first_token_redraw_enabled: true,
+    auto_continue_enabled: true,
   });
 });
 
@@ -85,7 +107,16 @@ test('prefsHandler routes dual-group member prefs and admin group switches safel
     calls.push({label, method: req.method, url: req.url, headers: req.headers, body: raw ? JSON.parse(raw) : null});
     res.writeHead(200, {'content-type': 'application/json'});
     if (req.url === '/api/family/control/prefs') {
-      res.end(JSON.stringify({ok: true, group_prefs: {retry_enabled: raw ? JSON.parse(raw).retry_enabled : true, inject_enabled: raw ? JSON.parse(raw).inject_enabled : true}}));
+      const b = raw ? JSON.parse(raw) : {};
+      res.end(JSON.stringify({
+        ok: true,
+        group_prefs: {
+          retry_enabled: b.retry_enabled ?? true,
+          inject_enabled: b.inject_enabled ?? true,
+          first_token_redraw_enabled: b.first_token_redraw_enabled ?? true,
+          auto_continue_enabled: b.auto_continue_enabled ?? true,
+        },
+      }));
       return;
     }
     res.end(JSON.stringify({
@@ -154,13 +185,37 @@ test('prefsHandler routes dual-group member prefs and admin group switches safel
   const rAdm = await fetch(url, {
     method: 'POST',
     headers: h,
-    body: JSON.stringify({group: 'family02', retry_enabled: false, inject_enabled: true}),
+    body: JSON.stringify({
+      group: 'family02',
+      retry_enabled: false,
+      inject_enabled: true,
+      first_token_redraw_enabled: false,
+      auto_continue_enabled: false,
+    }),
   });
   assert.equal(rAdm.status, 200);
-  assert.deepEqual(await rAdm.json(), {ok: true, group_prefs: {retry_enabled: false, inject_enabled: true}});
+  assert.deepEqual(await rAdm.json(), {
+    ok: true,
+    group_prefs: {
+      retry_enabled: false,
+      inject_enabled: true,
+      first_token_redraw_enabled: false,
+      auto_continue_enabled: false,
+    },
+  });
   assert.equal(calls.at(-1).label, 'fg2');
   assert.equal(calls.at(-1).url, '/api/family/control/prefs');
   assert.equal(calls.at(-1).headers['x-family-control'], 'ctrl2');
+
+  // Non-boolean new switches rejected with 400
+  assert.equal((await fetch(url, {
+    method: 'POST', headers: h,
+    body: JSON.stringify({group: 'family02', retry_enabled: true, inject_enabled: true, first_token_redraw_enabled: 'yes'}),
+  })).status, 400);
+  assert.equal((await fetch(url, {
+    method: 'POST', headers: h,
+    body: JSON.stringify({group: 'family02', retry_enabled: true, inject_enabled: true, auto_continue_enabled: 0}),
+  })).status, 400);
 
   // Invalid group rejected for admin
   assert.equal((await fetch(url, {
@@ -240,10 +295,14 @@ test('prefsHandler routes 3-group FAMILY_PANEL_SOCKETS and fails closed on inval
   assert.equal(calls.at(-1).headers['x-goog-api-key'], 'chan3');
   assert.equal((await fetch(url, {
     method: 'POST', headers: h,
-    body: JSON.stringify({retry_mode: 'safe', inject_enabled: false, inject_position: 'user_tail', inject_text: '', inject_skip_non_stream: true}),
+    body: JSON.stringify({retry_mode: 'safe', inject_enabled: false, inject_position: 'user_tail', inject_text: '', inject_skip_non_stream: true, first_token_redraw_enabled: false, auto_continue_enabled: false}),
   })).status, 200);
   assert.equal(calls.at(-1).label, 'fg3');
   assert.equal(calls.at(-1).headers['x-goog-api-key'], 'chan3');
+  assert.equal((await fetch(url, {
+    method: 'POST', headers: h,
+    body: JSON.stringify({retry_mode: 'safe', inject_enabled: false, inject_position: 'user_tail', inject_text: '', inject_skip_non_stream: true, auto_continue_enabled: 'no'}),
+  })).status, 400);
 
   // Unconfigured family04 rejected for member
   currentUser = {id: 30, group: 'family04', role: 1, status: 1};

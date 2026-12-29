@@ -497,6 +497,44 @@ test('成员偏好竞态保护：GET 失败显示重读、迟到 GET 不覆盖 P
   assert.match(byId.get('prefRetryHint').textContent, /最多 2 次/);
   assert.match(byId.get('prefRetryHint').textContent, /最多 1 次/);
 
+  // 5b) Dual slow-node redraw & auto-continue toggles load, hint, save, and reset
+  const postedBodies = [];
+  globalThis.fetch = async (_url, opts) => {
+    if (opts?.method === 'POST') postedBodies.push(JSON.parse(opts.body));
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        retry_mode: 'safe',
+        inject_enabled: false,
+        inject_position: 'user_tail',
+        inject_text: '',
+        inject_skip_non_stream: true,
+        first_token_redraw_enabled: false,
+        auto_continue_enabled: false,
+        group_retry_enabled: true,
+        group_inject_enabled: true,
+        group_first_token_redraw_enabled: false,
+        group_auto_continue_enabled: true,
+      }),
+    };
+  };
+  await member.loadMemberPrefs(st.state.generation);
+  assert.equal(byId.get('prefFirstRedrawEnabled').checked, false);
+  assert.equal(byId.get('prefAutoContinueEnabled').checked, false);
+  assert.match(byId.get('prefFirstRedrawHint').textContent, /管理员当前已关闭本组慢节点首包重抽总开关/);
+  assert.equal(byId.get('prefFirstRedrawHint').className, 'warn-text');
+  assert.match(byId.get('prefAutoContinueHint').textContent, /默认开启/);
+  byId.get('prefFirstRedrawEnabled').checked = true;
+  byId.get('prefAutoContinueEnabled').checked = false;
+  member.onPrefsEdit();
+  await member.saveMemberPrefs(false);
+  assert.equal(postedBodies.at(-1).first_token_redraw_enabled, true);
+  assert.equal(postedBodies.at(-1).auto_continue_enabled, false);
+  member.resetMemberPrefs();
+  assert.equal(byId.get('prefFirstRedrawEnabled').checked, true);
+  assert.equal(byId.get('prefAutoContinueEnabled').checked, true);
+
   // 6) Dynamic multi-group labels & 0992c56 groupName edge cases
   const comp = await loadEsm('panel/components.js');
   assert.equal(comp.groupName('family01'), '一号家庭组');

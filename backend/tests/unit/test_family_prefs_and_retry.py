@@ -125,6 +125,8 @@ def test_db_prefs_crud_validation_and_privacy(tmp_path: Path):
             "inject_position": "system_suffix",
             "inject_chars": len("line1\nline2"),
             "inject_skip_non_stream": False,
+            "first_token_redraw_enabled": True,
+            "auto_continue_enabled": True,
         }
         assert "inject_text" not in summary
 
@@ -135,10 +137,16 @@ def test_db_prefs_crud_validation_and_privacy(tmp_path: Path):
         assert eff.inject_enabled is False
         assert eff.group_retry_enabled is False
         assert eff.group_inject_enabled is False
+        assert eff.first_token_redraw_enabled is True
+        assert eff.auto_continue_enabled is True
         payload = member_prefs_payload(db, 2)
         assert payload["retry_mode"] == "aggressive"
         assert payload["inject_text"] == "line1\nline2"
         assert payload["group_retry_enabled"] is False
+        assert payload["first_token_redraw_enabled"] is True
+        assert payload["auto_continue_enabled"] is True
+        assert payload["group_first_token_redraw_enabled"] is True
+        assert payload["group_auto_continue_enabled"] is True
     finally:
         db.close()
 
@@ -481,7 +489,12 @@ async def test_family_prefs_http_routes(tmp_path: Path, monkeypatch):
                 json={"retry_enabled": False, "inject_enabled": True},
             )
             assert ok_admin.status_code == 200
-            assert ok_admin.json()["group_prefs"] == {"retry_enabled": False, "inject_enabled": True}
+            assert ok_admin.json()["group_prefs"] == {
+                "retry_enabled": False,
+                "inject_enabled": True,
+                "first_token_redraw_enabled": True,
+                "auto_continue_enabled": True,
+            }
 
             # Admin overview exposes privacy-safe summary only, never inject_text
             ov = await ac.get("/api/family/control", headers={"x-family-control": ctrl_key})
@@ -489,9 +502,16 @@ async def test_family_prefs_http_routes(tmp_path: Path, monkeypatch):
             body_text = ov.text
             assert "SECRET_TEXT_123" not in body_text
             ov_json = ov.json()
-            assert ov_json["group_prefs"] == {"retry_enabled": False, "inject_enabled": True}
+            assert ov_json["group_prefs"] == {
+                "retry_enabled": False,
+                "inject_enabled": True,
+                "first_token_redraw_enabled": True,
+                "auto_continue_enabled": True,
+            }
             assert ov_json["lines"][0]["prefs"]["inject_chars"] == len("SECRET_TEXT_123")
             assert "inject_text" not in ov_json["lines"][0]["prefs"]
+            assert ov_json["lines"][0]["prefs"]["first_token_redraw_enabled"] is True
+            assert ov_json["lines"][0]["prefs"]["auto_continue_enabled"] is True
     finally:
         bindings.close()
 
@@ -2356,3 +2376,100 @@ def test_first_token_redraw_state_lifecycle_and_gates(monkeypatch):
     # Invalid env falls back to default 2
     monkeypatch.setenv("FAMILY_FIRST_TIMEOUT_MAX_REDRAWS", "invalid")
     assert first_timeout_max_redraws() == 2
+
+
+def test_legacy_db_migrates_new_prefs_columns_and_and_semantics(tmp_path: Path):
+    import sqlite3
+
+    db_path = tmp_path / "legacy_family.db"
+    db = open_database(db_path)
+    db.close()
+
+    # Simulate an older schema before the two new columns existed.
+    conn = sqlite3.connect(db_path)
+    with conn:
+        conn.execute("DROP TABLE group_prefs")
+        conn.execute("DROP TABLE member_prefs")
+        conn.execute(
+            """CREATE TABLE group_prefs (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                retry_enabled INTEGER NOT NULL DEFAULT 1 CHECK(retry_enabled IN (0,1)),
+                inject_enabled INTEGER NOT NULL DEFAULT 1 CHECK(inject_enabled IN (0,1)),
+                updated_ns INTEGER NOT NULL DEFAULT 0
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO group_prefs(id, retry_enabled, inject_enabled, updated_ns) VALUES(1, 0, 1, 10)"
+        )
+        conn.execute(
+            """CREATE TABLE member_prefs (
+                member INTEGER PRIMARY KEY,
+                retry_mode TEXT NOT NULL DEFAULT 'off' CHECK(retry_mode IN ('off','safe','aggressive')),
+                inject_enabled INTEGER NOT NULL DEFAULT 0 CHECK(inject_enabled IN (0,1)),
+                inject_position TEXT NOT NULL DEFAULT 'user_tail' CHECK(inject_position IN ('user_tail','system_suffix','system_prefix')),
+                inject_text TEXT NOT NULL DEFAULT '',
+                inject_skip_non_stream INTEGER NOT NULL DEFAULT 1 CHECK(inject_skip_non_stream IN (0,1)),
+                updated_ns INTEGER NOT NULL DEFAULT 0
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO member_prefs(member, retry_mode, inject_enabled, inject_position, inject_text, inject_skip_non_stream, updated_ns) "
+            "VALUES(2, 'safe', 0, 'user_tail', '', 1, 10)"
+        )
+    conn.close()
+
+    # Re-opening migrates both tables idempotently and defaults new toggles to True (1)
+    migrated = open_database(db_path)
+    try:
+        gp = get_group_prefs(migrated)
+        assert gp.retry_enabled is False
+        assert gp.inject_enabled is True
+        assert gp.first_token_redraw_enabled is True
+        assert gp.auto_continue_enabled is True
+        mp = get_member_prefs(migrated, 2)
+        assert mp.retry_mode == "safe"
+        assert mp.first_token_redraw_enabled is True
+        assert mp.auto_continue_enabled is True
+
+        # Effective semantics = group AND member
+        set_group_prefs(
+            migrated,
+            retry_enabled=True,
+            inject_enabled=True,
+            first_token_redraw_enabled=False,
+            auto_continue_enabled=True,
+        )
+        set_member_prefs(
+            migrated,
+            2,
+            retry_mode="safe",
+            inject_enabled=False,
+            inject_position="user_tail",
+            inject_text="",
+            inject_skip_non_stream=True,
+            first_token_redraw_enabled=True,
+            auto_continue_enabled=False,
+        )
+        eff = get_effective_prefs(migrated, 2)
+        assert eff.first_token_redraw_enabled is False
+        assert eff.auto_continue_enabled is False
+        assert eff.group_first_token_redraw_enabled is False
+        assert eff.group_auto_continue_enabled is True
+
+        # Legacy callers omitting the new kwargs preserve existing DB values
+        gp2 = set_group_prefs(migrated, retry_enabled=False, inject_enabled=False)
+        assert gp2.first_token_redraw_enabled is False
+        assert gp2.auto_continue_enabled is True
+        mp2 = set_member_prefs(
+            migrated,
+            2,
+            retry_mode="off",
+            inject_enabled=False,
+            inject_position="user_tail",
+            inject_text="",
+            inject_skip_non_stream=True,
+        )
+        assert mp2.first_token_redraw_enabled is True
+        assert mp2.auto_continue_enabled is False
+    finally:
+        migrated.close()

@@ -108,12 +108,16 @@ class MemberPrefsInput(BaseModel):
     inject_position: Literal["user_tail", "system_suffix", "system_prefix"]
     inject_text: str = Field(default="", max_length=MAX_INJECT_TEXT_CHARS)
     inject_skip_non_stream: bool = True
+    first_token_redraw_enabled: bool | None = None
+    auto_continue_enabled: bool | None = None
 
 
 class GroupPrefsInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     retry_enabled: bool
     inject_enabled: bool
+    first_token_redraw_enabled: bool | None = None
+    auto_continue_enabled: bool | None = None
 
 
 def _bridge(request: Request) -> bytes:
@@ -462,6 +466,8 @@ async def admin_update_group_prefs(
             family.bindings.db,
             retry_enabled=payload.retry_enabled,
             inject_enabled=payload.inject_enabled,
+            first_token_redraw_enabled=payload.first_token_redraw_enabled,
+            auto_continue_enabled=payload.auto_continue_enabled,
         )
         record_audit(
             family.bindings.db,
@@ -471,6 +477,8 @@ async def admin_update_group_prefs(
             detail={
                 "retry_enabled": gp.retry_enabled,
                 "inject_enabled": gp.inject_enabled,
+                "first_token_redraw_enabled": gp.first_token_redraw_enabled,
+                "auto_continue_enabled": gp.auto_continue_enabled,
             },
         )
         return {
@@ -478,6 +486,8 @@ async def admin_update_group_prefs(
             "group_prefs": {
                 "retry_enabled": gp.retry_enabled,
                 "inject_enabled": gp.inject_enabled,
+                "first_token_redraw_enabled": gp.first_token_redraw_enabled,
+                "auto_continue_enabled": gp.auto_continue_enabled,
             },
         }
     except ValueError as exc:
@@ -654,6 +664,8 @@ async def update_my_prefs(
                 inject_position=payload.inject_position,
                 inject_text=payload.inject_text,
                 inject_skip_non_stream=payload.inject_skip_non_stream,
+                first_token_redraw_enabled=payload.first_token_redraw_enabled,
+                auto_continue_enabled=payload.auto_continue_enabled,
             )
             return member_prefs_payload(family.bindings.db, member)
     except Unavailable as exc:

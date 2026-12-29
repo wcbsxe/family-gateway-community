@@ -608,3 +608,76 @@ async def test_first_token_timeout_error_vs_idle_and_total():
     assert err_total.status_code == 504
     assert not getattr(err_total, "first_token_timeout", False)
     assert "总时长" in err_total.detail
+
+
+@pytest.mark.asyncio
+async def test_reset_round_deadline_uses_post_first_buffered_for_native_continuation():
+    import json
+
+    from aistudio_api.infrastructure.gateway.client import PreparedRequest
+    from aistudio_api.infrastructure.gateway.streaming import StreamingGateway
+
+    guard = RequestGuard(
+        Limits(first=0.05, idle=0.10, total=1.0, post_first_buffered=0.35),
+        stream=True,
+        buffered=False,
+    )
+    orig_end = guard.end
+    guard.observe([("thinking", "round1")], None)
+    assert guard.seen is True
+    async with guard.watch():
+        await asyncio.sleep(0.02)
+        assert guard.reset_round_deadline() is True
+        assert guard.seen is True
+        assert guard.end == orig_end
+        # Wait longer than both first (0.05s) and idle (0.10s), inside post_first_buffered (0.35s)
+        await asyncio.sleep(0.18)
+
+    # Full StreamingGateway integration: Round 2 takes longer than short first (0.08s) and idle (0.10s)
+    sent = 0
+
+    class SlowRound2Session:
+        async def send_streaming_request(self, **_kwargs):
+            nonlocal sent
+            sent += 1
+            if sent == 1:
+                yield ("status", 200)
+                chunk = [
+                    [[[[[None, "part1"]], "model"], 22, None, None, None, None, None, None, "cont-1"]],
+                    None,
+                    [100, 10, 110],
+                ]
+                yield ("chunk", (")]}'\n[[" + json.dumps(chunk) + "]]").encode("utf-8"))
+                return
+            await asyncio.sleep(0.20)
+            yield ("status", 200)
+            chunk = [
+                [[[[[None, "part2"]], "model"], 1]],
+                None,
+                [100, 20, 120],
+            ]
+            yield ("chunk", (")]}'\n[[" + json.dumps(chunk) + "]]").encode("utf-8"))
+
+    gw_guard = RequestGuard(
+        Limits(first=0.08, idle=0.10, total=1.2, post_first_buffered=0.50),
+        stream=True,
+        buffered=False,
+    )
+    prep = PreparedRequest(
+        url="https://example.invalid/GenerateContent",
+        headers={},
+        body=json.dumps(["models/gemini-4-carbon", [], None, [None, None, None, 32768]]),
+        model="gemini-4-carbon",
+        max_tokens=65536,
+    )
+    gw = StreamingGateway(session=SlowRound2Session())
+    events = []
+    async with gw_guard.watch():
+        async for ev in gw.stream_chat(request=prep, model="gemini-4-carbon"):
+            events.append(ev)
+    assert sent == 2
+    assert any(k == "body" and v == "part2" for k, v in events)
+    usage_events = [v for k, v in events if k == "usage" and isinstance(v, dict)]
+    assert len(usage_events) >= 2
+    assert usage_events[0]["prompt_tokens"] == 100
+    assert usage_events[-1]["completion_tokens"] == 30

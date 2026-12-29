@@ -187,6 +187,8 @@ export function estimateNotice(p, showConservative, shared) {
 
 export function prefsSummaryText(p) {
   const retry = RETRY_LABELS[p?.retry_mode] || '关闭';
+  const redraw = p?.first_token_redraw_enabled === false ? '已关' : '已开';
+  const cont = p?.auto_continue_enabled === false ? '已关' : '已开';
   const inj = p?.inject_enabled
     ? '已开（' +
       (POS_LABELS[p.inject_position] || '末条用户末尾') +
@@ -198,7 +200,7 @@ export function prefsSummaryText(p) {
     : p?.inject_chars > 0
       ? '已关（已存 ' + p.inject_chars + ' 字）'
       : '已关';
-  return '偏好：静默重试 ' + retry + ' · 提示词注入 ' + inj;
+  return '偏好：静默重试 ' + retry + ' · 首包重抽 ' + redraw + ' · 断流续写 ' + cont + ' · 提示词注入 ' + inj;
 }
 
 // ---------- Safe DOM Builder ----------

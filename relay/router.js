@@ -3,12 +3,18 @@ const http=require('node:http');
 const fs=require('node:fs');
 const path=require('node:path');
 const {Transform}=require('node:stream');
+const zlib=require('node:zlib');
 if(require.main===module&&!process.env.FAMILY_PUBLIC_DOMAIN)throw Error('Missing FAMILY_PUBLIC_DOMAIN');
 const port=Number(process.env.PORT||3000);
 const dest=Number(process.env.DEST||3001);
 const keepAliveMs=(()=>{
   const raw=Number(process.env.FAMILY_KEEPALIVE_MS);
   return Number.isFinite(raw)&&raw>0?raw:15000;
+})();
+const firstKeepAliveMs=(()=>{
+  const raw=Number(process.env.FAMILY_FIRST_KEEPALIVE_MS);
+  const base=Number.isFinite(raw)&&raw>0?raw:5000;
+  return Math.min(base,keepAliveMs);
 })();
 const familyUsageModule=require('./family-usage');
 const familyUsage=familyUsageModule.configure(dest);
@@ -215,34 +221,60 @@ function streamFilter(stats,res,model){
 }
 // 只在等待上游时保活。短请求保留真实 HTTP 状态，迟到的错误使用协议内错误。
 function keepAlive(req,res,stats){
-  let chunks=[],timer,stream,model='gateway',started=false,closed=false;
-  const clear=()=>{clearInterval(timer);chunks=null;closed=true};
+  const encoding=String(req.headers['content-encoding']||'').trim().toLowerCase();
+  let chunks=[],firstTimer=null,intervalTimer=null,stream,model='gateway',started=false,closed=false;
+  const clear=()=>{
+    if(firstTimer){clearTimeout(firstTimer);firstTimer=null;}
+    if(intervalTimer){clearInterval(intervalTimer);intervalTimer=null;}
+    chunks=null;
+    closed=true;
+  };
+  const emitBeat=()=>{
+    if(closed||res.destroyed||res.writableEnded)return clear();
+    if(!started){
+      if(!chunks)return clear();
+      try{
+        let buf=Buffer.concat(chunks);
+        if(encoding==='gzip'){
+          buf=zlib.gunzipSync(buf,{maxOutputLength:32*1024*1024});
+        }else if(encoding==='deflate'){
+          buf=zlib.inflateSync(buf,{maxOutputLength:32*1024*1024});
+        }else if(encoding&&encoding!=='identity'){
+          return clear();
+        }
+        const body=JSON.parse(buf.toString('utf8'));
+        if(!body||typeof body!=='object'||Array.isArray(body))return clear();
+        stream=body.stream===true;
+        if(typeof body.model==='string'&&body.model.trim())model=body.model.trim().slice(0,120);
+      }catch{return clear();}
+      chunks=null;
+      started=true;
+      stats.keepalive=stream?'sse':'json';
+      res.writeHead(200,{'Content-Type':stream?'text/event-stream; charset=utf-8':'application/json; charset=utf-8',
+        'Cache-Control':'no-store, no-transform','X-Accel-Buffering':'no','X-Content-Type-Options':'nosniff'});
+    }
+    if(!res.writableNeedDrain)res.write(stream?': keep-alive\n\n':' \n');
+  };
   res.once('close',clear);
-  req.on('data',chunk=>{
-    if(stats.bytes>32*1024*1024)chunks=null;
-    if(chunks)chunks.push(chunk);
-  });
-  req.once('end',()=>{
-    if(closed||!chunks)return;
-    timer=setInterval(()=>{
-      if(res.destroyed||res.writableEnded)return clear();
-      if(!started){
-        try{
-          const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));
-          if(!body||typeof body!=='object'||Array.isArray(body))return clear();
-          stream=body.stream===true;
-          if(typeof body.model==='string'&&body.model.trim())model=body.model.trim().slice(0,120);
-        }catch{return clear()}
-        chunks=null;
-        started=true;
-        stats.keepalive=stream?'sse':'json';
-        res.writeHead(200,{'Content-Type':stream?'text/event-stream; charset=utf-8':'application/json; charset=utf-8',
-          'Cache-Control':'no-store, no-transform','X-Accel-Buffering':'no','X-Content-Type-Options':'nosniff'});
-      }
-      if(!res.writableNeedDrain)res.write(stream?': keep-alive\n\n':' \n');
-    },keepAliveMs);
-    timer.unref();
-  });
+  if(encoding&&encoding!=='identity'&&encoding!=='gzip'&&encoding!=='deflate'){
+    clear();
+  }else{
+    req.on('data',chunk=>{
+      if(stats.bytes>32*1024*1024)chunks=null;
+      if(chunks)chunks.push(chunk);
+    });
+    req.once('end',()=>{
+      if(closed||!chunks)return;
+      firstTimer=setTimeout(()=>{
+        firstTimer=null;
+        emitBeat();
+        if(closed||!started||res.destroyed||res.writableEnded)return;
+        intervalTimer=setInterval(emitBeat,keepAliveMs);
+        intervalTimer.unref();
+      },firstKeepAliveMs);
+      firstTimer.unref();
+    });
+  }
   return {
     clear,
     get started(){return started},
@@ -367,7 +399,8 @@ const server=http.createServer((req,res)=>{
     req.once('end',()=>stats.readMs=Date.now()-begin);
     res.once('close',()=>console.log('[ingress]',JSON.stringify({...stats,complete:res.writableFinished,totalMs:Date.now()-begin})));
   }
-  const beat=chat && !req.headers['content-encoding'] && /^application\/json\b/i.test(req.headers['content-type']||'')
+  const reqEncoding=String(req.headers['content-encoding']||'').trim().toLowerCase();
+  const beat=chat && (!reqEncoding||reqEncoding==='identity'||reqEncoding==='gzip'||reqEncoding==='deflate') && /^application\/json\b/i.test(req.headers['content-type']||'')
     ?keepAlive(req,res,stats):null;
   const upstream=http.request(opts,reply=>{
     beat?.clear();

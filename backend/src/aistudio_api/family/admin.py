@@ -113,6 +113,8 @@ def snapshot(path: Path, rows, accounts, daily):
         "group_prefs": {
             "retry_enabled": gp.retry_enabled,
             "inject_enabled": gp.inject_enabled,
+            "first_token_redraw_enabled": gp.first_token_redraw_enabled,
+            "auto_continue_enabled": gp.auto_continue_enabled,
         },
     }
 

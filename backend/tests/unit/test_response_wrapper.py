@@ -866,7 +866,7 @@ async def test_wrap_tool_spec_only_on_wrap_and_idempotent_with_prefs():
         contents=[{"role": "user", "parts": [{"inlineData": {"mimeType": "image/png", "data": "AA=="}}]}],
     )
     media_out, media_mode = w.prepare(media_req, MODEL, stream=True, prefs=prefs)
-    assert media_mode == "native" and media_out.tools is None
+    assert media_mode == "buffer" and media_out.tools is None
 
     json_req = request(
         familyComplete=True,
@@ -887,7 +887,7 @@ async def test_wrap_tool_spec_only_on_wrap_and_idempotent_with_prefs():
         ],
     )
     tr_out, tr_mode = w.prepare(tool_resp_req, MODEL, stream=True, prefs=prefs)
-    assert tr_mode == "native" and tr_out.tools is None
+    assert tr_mode == "buffer" and tr_out.tools is None
 
     # Extraction delivers multi-paragraph Markdown once, discarding duplicate plain text
     md = "# Title\n\nParagraph 1.\n\n- item 1\n- item 2\n"
@@ -1377,3 +1377,138 @@ async def test_buffer_plain_text_partial_sink_and_mark_partial_timeout(caplog):
         assert fake_usage.delivery == "partial_timeout"
     finally:
         current_usage.reset(tok)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "media_part",
+    [
+        {"inlineData": {"mimeType": "image/png", "data": "AA=="}},
+        {"fileData": {"mimeType": "image/png", "fileUri": "files/synthetic-img"}},
+    ],
+)
+async def test_media_input_routes_to_buffer_and_blocks_truncated_stream(tmp_path, media_part):
+    from aistudio_api.family.bindings import Bindings
+    from aistudio_api.family.usage import Usage, current_usage
+
+    req = request(
+        familyComplete=True,
+        contents=[
+            {"role": "user", "parts": [media_part, {"text": "describe image"}]},
+        ],
+    )
+    b = Bindings(tmp_path / "media_buffer.db")
+    b.bind(1, 2, "acc-media")
+    b.pause(1, False)
+    try:
+        with b.acquire(2) as binding:
+            u = Usage(b.db, binding.version)
+            tok = current_usage.set(u)
+            try:
+                u.start(MODEL, True, True)
+                out1, mode1 = w.prepare(req, MODEL)
+                out2, mode2 = w.prepare(out1, MODEL)
+            finally:
+                current_usage.reset(tok)
+                u.close()
+            assert mode1 == mode2 == "buffer"
+            assert out1 is req and out2 is out1
+            assert out1.tools is None and out2.tools is None
+            assert b.db.execute(
+                "SELECT mode, route_reason, has_tools FROM delivery_events WHERE request_id=?",
+                (u.id,),
+            ).fetchone() == ("buffer", "media_input", 0)
+
+        # output_config must still stay on native even when media is present
+        for cfg in ({"responseModalities": ["IMAGE"]}, {"responseMimeType": "application/json"}):
+            cfg_req = request(
+                familyComplete=True,
+                generationConfig=cfg,
+                contents=[{"role": "user", "parts": [media_part]}],
+            )
+            with b.acquire(2) as binding:
+                u = Usage(b.db, binding.version)
+                tok = current_usage.set(u)
+                try:
+                    u.start(MODEL, True, True)
+                    cfg_out, cfg_mode = w.prepare(cfg_req, MODEL)
+                finally:
+                    current_usage.reset(tok)
+                    u.close()
+                assert cfg_mode == "native" and cfg_out.tools is None
+                assert b.db.execute(
+                    "SELECT mode, route_reason, has_tools FROM delivery_events WHERE request_id=?",
+                    (u.id,),
+                ).fetchone() == ("native", "output_config", 0)
+    finally:
+        b.close()
+
+    emitted = []
+
+    async def truncated():
+        yield "body", "partial-before-drop"
+
+    with pytest.raises(w.DeliveryError):
+        async for ev in w.complete_events(truncated(), "buffer"):
+            emitted.append(ev)
+    assert emitted == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "contents",
+    [
+        [
+            {"role": "user", "parts": [{"text": "first"}]},
+            {"role": "model", "parts": [{"thoughtSignature": "sig-only"}]},
+            {"role": "user", "parts": [{"text": "follow up"}]},
+        ],
+        [
+            {"role": "user", "parts": [{"text": "run tool"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "lookup", "id": "1"}}]},
+            {
+                "role": "tool",
+                "parts": [{"functionResponse": {"name": "lookup", "id": "1", "response": {"ok": True}}}],
+            },
+            {"role": "user", "parts": [{"text": "summarize"}]},
+        ],
+    ],
+)
+async def test_history_routes_to_buffer_and_blocks_truncated_stream(tmp_path, contents):
+    from aistudio_api.family.bindings import Bindings
+    from aistudio_api.family.usage import Usage, current_usage
+
+    req = request(familyComplete=True, contents=contents)
+    b = Bindings(tmp_path / "history_buffer.db")
+    b.bind(1, 2, "acc-history")
+    b.pause(1, False)
+    try:
+        with b.acquire(2) as binding:
+            u = Usage(b.db, binding.version)
+            tok = current_usage.set(u)
+            try:
+                u.start(MODEL, True, True)
+                out1, mode1 = w.prepare(req, MODEL)
+                out2, mode2 = w.prepare(out1, MODEL)
+            finally:
+                current_usage.reset(tok)
+                u.close()
+            assert mode1 == mode2 == "buffer"
+            assert out1 is req and out2 is out1
+            assert out1.tools is None and out2.tools is None
+            assert b.db.execute(
+                "SELECT mode, route_reason, has_tools FROM delivery_events WHERE request_id=?",
+                (u.id,),
+            ).fetchone() == ("buffer", "history", 0)
+    finally:
+        b.close()
+
+    emitted = []
+
+    async def truncated():
+        yield "body", "partial-history-text"
+
+    with pytest.raises(w.DeliveryError):
+        async for ev in w.complete_events(truncated(), "buffer"):
+            emitted.append(ev)
+    assert emitted == []

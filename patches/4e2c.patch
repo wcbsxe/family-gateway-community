@@ -785,13 +785,19 @@ index cdab782..fe36a0e 100644
  from aistudio_api.infrastructure.gateway.session import SessionContext
  from aistudio_api.infrastructure.gateway.wire_parser import (
      is_terminal_wire_finish_reason,
-@@ -84,6 +103,61 @@ def _effective_max_retries() -> int:
+@@ -84,6 +103,91 @@ def _effective_max_retries() -> int:
      return get_max_retries()
  
  
-+def _limits_for_model(req: GeminiGenerateContentRequest, model_path: str):
++def _limits_for_model(
++    req: GeminiGenerateContentRequest,
++    model_path: str,
++    *,
++    first_token_redraw: bool = True,
++):
++    target = model_path if first_token_redraw else None
 +    try:
-+        return limits_for(req, model=model_path)
++        return limits_for(req, model=target)
 +    except TypeError:
 +        return limits_for(req)
 +
@@ -808,9 +814,14 @@ index cdab782..fe36a0e 100644
 +        return None
 +
 +
-+def _group_retry_enabled() -> bool:
++def _first_token_redraw_enabled() -> bool:
 +    prefs = _current_family_prefs()
-+    return True if prefs is None else prefs.group_retry_enabled
++    return True if prefs is None else prefs.first_token_redraw_enabled
++
++
++def _auto_continue_enabled() -> bool:
++    prefs = _current_family_prefs()
++    return True if prefs is None else prefs.auto_continue_enabled
 +
 +
 +def _finish_attempt_outcome(outcome: str) -> None:
@@ -818,6 +829,23 @@ index cdab782..fe36a0e 100644
 +    if usage is not None and usage.pending:
 +        usage.outcome = outcome
 +        usage.finish("unknown")
++
++
++def _raise_first_timeout_for_attempts(
++    exc: FirstTokenTimeoutError, used: int
++) -> None:
++    total_tries = used + 1
++    if used == 0:
++        raise FirstTokenTimeoutError(
++            detail=(
++                "上游排队长时间未开始思考，已停止本次等待。"
++                "当前该模型节点较拥挤，建议稍等片刻重试，或先切换低思考档位 / 其他模型。"
++            ),
++            attempts=1,
++        ) from exc
++    if total_tries != 3:
++        raise FirstTokenTimeoutError(attempts=total_tries) from exc
++    raise exc
 +
 +
 +def _check_redraw_still_valid(guard: RequestGuard | None) -> bool:
@@ -832,9 +860,11 @@ index cdab782..fe36a0e 100644
 +        ).fetchone()
 +        if not still_active:
 +            return False
-+        if not get_effective_prefs(usage.db, route_active.binding.member).group_retry_enabled:
++        if not get_effective_prefs(
++            usage.db, route_active.binding.member
++        ).first_token_redraw_enabled:
 +            return False
-+    elif not _group_retry_enabled():
++    elif not _first_token_redraw_enabled():
 +        return False
 +    if guard is not None:
 +        if guard.seen or guard.end - guard.clock() <= 15.0:
@@ -847,7 +877,7 @@ index cdab782..fe36a0e 100644
  async def handle_attempt_exception(
      exc: Exception,
      *,
-@@ -95,6 +169,9 @@ async def handle_attempt_exception(
+@@ -95,6 +199,9 @@ async def handle_attempt_exception(
      endpoint: str = "generateContent",
      stream: bool = False,
      duration_ms: float = 0.0,
@@ -857,7 +887,7 @@ index cdab782..fe36a0e 100644
  ) -> bool:
      return await _handle_attempt_exception(
          exc,
-@@ -108,6 +185,9 @@ async def handle_attempt_exception(
+@@ -108,6 +215,9 @@ async def handle_attempt_exception(
          duration_ms=duration_ms,
          switch_account=try_switch_account,
          record_event=record_rotator_event,
@@ -867,7 +897,7 @@ index cdab782..fe36a0e 100644
      )
  
  
-@@ -115,9 +195,11 @@ async def _do_generate_content(
+@@ -115,9 +225,11 @@ async def _do_generate_content(
      model_path: str,
      req: GeminiGenerateContentRequest,
      client: AIStudioClient,
@@ -879,7 +909,7 @@ index cdab782..fe36a0e 100644
      max_retries = _effective_max_retries()
      total_attempts = max_retries + AUTH_403_MAX_RETRIES
      ordinary_attempt = 0
-@@ -128,6 +210,8 @@ async def _do_generate_content(
+@@ -128,6 +240,8 @@ async def _do_generate_content(
          normalized = None
          request_ctx: SessionContext | None = None
          attempt_start = time.perf_counter()
@@ -888,7 +918,7 @@ index cdab782..fe36a0e 100644
          try:
              normalized = normalize_gemini_request(req, model_path)
              ensured_ctx = await ensure_active_account(attempt, model=model_path)
-@@ -162,6 +246,11 @@ async def _do_generate_content(
+@@ -162,6 +276,11 @@ async def _do_generate_content(
              auth_manager.current_prepared = None
  
              raw_fr = output.candidates[0].finish_reason if output.candidates else None
@@ -900,7 +930,7 @@ index cdab782..fe36a0e 100644
              if is_gemini4_model(
                  normalized.model
              ) and not is_terminal_wire_finish_reason(raw_fr):
-@@ -202,13 +291,12 @@ async def _do_generate_content(
+@@ -202,13 +321,12 @@ async def _do_generate_content(
                  pt,
                  ct,
              )
@@ -915,7 +945,7 @@ index cdab782..fe36a0e 100644
                                  function_name_map=normalized.function_name_map,
                              ),
                          ),
-@@ -220,9 +308,11 @@ async def _do_generate_content(
+@@ -220,9 +338,11 @@ async def _do_generate_content(
                  modelVersion=normalized.model,
                  responseId=output.response_id or None,
              )
@@ -928,7 +958,7 @@ index cdab782..fe36a0e 100644
                  exc,
                  (
                      SessionExpiredError,
-@@ -247,9 +337,13 @@ async def _do_generate_content(
+@@ -247,9 +367,13 @@ async def _do_generate_content(
                  model_path=model_path,
                  normalized_model=normalized.model if normalized else None,
                  request_ctx=request_ctx,
@@ -942,7 +972,7 @@ index cdab782..fe36a0e 100644
              ):
                  ordinary_attempt += 1
                  auth_manager.current_prepared = None
-@@ -269,11 +363,42 @@ async def handle_gemini_generate_content(
+@@ -269,11 +393,50 @@ async def handle_gemini_generate_content(
      *,
      stream: bool,
  ):
@@ -963,12 +993,20 @@ index cdab782..fe36a0e 100644
 +    guard = None
 +    if usage_record := current_usage.get():
 +        usage_record.start(model_path, stream, req.familyComplete)
++    effective_prefs = _current_family_prefs()
 +    req, mode = wrapper.prepare(
-+        req, model_path, stream=stream, prefs=_current_family_prefs()
++        req, model_path, stream=stream, prefs=effective_prefs
 +    )
 +    if usage_record:
++        redraw_on = (
++            True
++            if effective_prefs is None
++            else effective_prefs.first_token_redraw_enabled
++        )
 +        guard = RequestGuard(
-+            _limits_for_model(req, model_path), stream=stream, buffered=mode != "native"
++            _limits_for_model(req, model_path, first_token_redraw=redraw_on),
++            stream=stream,
++            buffered=mode != "native",
 +        )
      if stream:
          return _build_gemini_streaming_response(
@@ -987,7 +1025,7 @@ index cdab782..fe36a0e 100644
      try:
          return await asyncio.wait_for(asyncio.shield(gen_task), timeout=10.0)
      except asyncio.CancelledError:
-@@ -317,12 +442,159 @@ async def handle_gemini_generate_content(
+@@ -317,12 +480,159 @@ async def handle_gemini_generate_content(
          )
  
  
@@ -1147,7 +1185,7 @@ index cdab782..fe36a0e 100644
      async def stream_with_retries():
          normalized = None
          request_ctx: SessionContext | None = None
-@@ -333,34 +605,76 @@ def _build_gemini_streaming_response(
+@@ -333,34 +643,76 @@ def _build_gemini_streaming_response(
                  model_path,
                  len(req.contents),
              )
@@ -1232,7 +1270,7 @@ index cdab782..fe36a0e 100644
                      )
                      effective_ctx = auth_manager.resolve_pinned_context(client) or (
                          ensured_ctx
-@@ -371,29 +685,78 @@ def _build_gemini_streaming_response(
+@@ -371,29 +723,78 @@ def _build_gemini_streaming_response(
                      request_account(request_ctx)
                      force_recreate = auth_manager.force_recreate_signer
                      auth_manager.force_recreate_signer = False
@@ -1322,7 +1360,7 @@ index cdab782..fe36a0e 100644
                                  if is_terminal_wire_finish_reason(text):
                                      saw_terminal_finish_reason = True
                                      final_finish_reason = (
-@@ -404,6 +767,8 @@ def _build_gemini_streaming_response(
+@@ -404,6 +805,8 @@ def _build_gemini_streaming_response(
                              elif event_type == "response_id":
                                  latest_response_id = str(text)
                              elif event_type == "thought_signature":
@@ -1331,7 +1369,7 @@ index cdab782..fe36a0e 100644
                                  if buffered_thought_sig:
                                      chunk = format_sse_event(
                                          "thought_signature",
-@@ -422,6 +787,19 @@ def _build_gemini_streaming_response(
+@@ -422,6 +825,19 @@ def _build_gemini_streaming_response(
                              elif event_type == "done":
                                  continue
                              else:
@@ -1351,7 +1389,7 @@ index cdab782..fe36a0e 100644
                                  attach_sig: str | None = (
                                      str(buffered_thought_sig)
                                      if buffered_thought_sig
-@@ -478,8 +856,26 @@ def _build_gemini_streaming_response(
+@@ -478,8 +894,26 @@ def _build_gemini_streaming_response(
                                              ttft_ms,
                                          )
                                      has_yielded_data = True
@@ -1379,7 +1417,7 @@ index cdab782..fe36a0e 100644
                          chunk = format_sse_event(
                              "thought_signature",
                              buffered_thought_sig,
-@@ -497,9 +893,364 @@ def _build_gemini_streaming_response(
+@@ -497,9 +931,418 @@ def _build_gemini_streaming_response(
                          raise TransportError(
                              "Gemini 4 stream ended without a terminal finish_reason (incomplete response)"
                          )
@@ -1453,8 +1491,10 @@ index cdab782..fe36a0e 100644
 +                            (guard.end - guard.clock()) if guard is not None else None
 +                        )
 +                        target_model = normalized.model if normalized else model_path
++                        auto_continue_on = _auto_continue_enabled()
 +                        if (
-+                            is_missing_finish
++                            auto_continue_on
++                            and is_missing_finish
 +                            and wrapper.can_auto_continue(
 +                                finish_reason=last_raw_finish_reason,
 +                                error_status=None,
@@ -1489,7 +1529,8 @@ index cdab782..fe36a0e 100644
 +                            )
 +                            continue
 +                        if (
-+                            is_missing_finish
++                            auto_continue_on
++                            and is_missing_finish
 +                            and wrapper.is_interrupted_finish(last_raw_finish_reason)
 +                            and not has_tools_or_media_emitted
 +                            and not structured_output
@@ -1553,17 +1594,59 @@ index cdab782..fe36a0e 100644
 +                        timeout_outcome = (
 +                            "first_token_timeout" if is_first_tok else "timeout"
 +                        )
++                        auto_continue_on = _auto_continue_enabled()
 +                        if (
-+                            in_auto_continue
++                            not is_first_tok
++                            and auto_continue_on
 +                            and not has_tools_or_media_emitted
 +                            and not structured_output
 +                            and len(partial_now.strip()) >= wrapper.MIN_PARTIAL_CHARS
 +                            and wrapper.is_interrupted_finish(last_raw_finish_reason)
 +                        ):
-+                            _finish_attempt_outcome(timeout_outcome)
 +                            target_model = (
 +                                normalized.model if normalized else model_path
 +                            )
++                            remaining_s = (
++                                (guard.end - guard.clock())
++                                if guard is not None
++                                else None
++                            )
++                            if (
++                                not in_auto_continue
++                                and wrapper.can_auto_continue(
++                                    finish_reason=last_raw_finish_reason,
++                                    error_status=None,
++                                    partial_text=partial_now,
++                                    thinking_only=False,
++                                    in_tool_call=has_tools_or_media_emitted,
++                                    has_media=has_tools_or_media_emitted,
++                                    structured_output=structured_output,
++                                    mode=effective_mode,
++                                    continues_used=continues_used,
++                                    max_continues=max_auto_continue_rounds,
++                                    remaining_budget_s=remaining_s,
++                                )
++                                and (guard is None or guard.reset_round_deadline())
++                            ):
++                                _finish_attempt_outcome(timeout_outcome)
++                                continues_used += 1
++                                in_auto_continue = True
++                                if effective_mode == "wrap":
++                                    effective_mode = "buffer"
++                                current_req = wrapper.build_continuation_request(
++                                    orig_req, partial_now, target_model
++                                )
++                                auth_manager.current_prepared = None
++                                auth_manager.pinned_ctx = None
++                                logger.info(
++                                    "family_auto_continue_start round=%d model=%s mode=%s partial_chars=%d reason=timeout",
++                                    continues_used,
++                                    target_model,
++                                    effective_mode,
++                                    len(partial_now),
++                                )
++                                continue
++                            _finish_attempt_outcome(timeout_outcome)
 +                            for out_chunk in _finish_partial_timeout(
 +                                target_model=target_model,
 +                                request_ctx=request_ctx,
@@ -1592,15 +1675,19 @@ index cdab782..fe36a0e 100644
 +                            delay = first_redraw_state.plan(
 +                                seen=bool(guard and guard.seen),
 +                                client_emitted=has_yielded_data,
-+                                group_retry_enabled=_group_retry_enabled(),
++                                group_retry_enabled=_first_token_redraw_enabled(),
 +                                remaining_budget_s=remaining_s,
 +                            )
 +                            if delay is None:
-+                                raise
++                                _raise_first_timeout_for_attempts(
++                                    exc, first_redraw_state.used
++                                )
 +                            if guard is not None and not guard.extend_for_backoff(
 +                                delay
 +                            ):
-+                                raise
++                                _raise_first_timeout_for_attempts(
++                                    exc, first_redraw_state.used
++                                )
 +                            logger.info(
 +                                "family_first_token_redraw next=%d wait_s=%.1f model=%s",
 +                                first_redraw_state.used + 1,
@@ -1609,7 +1696,9 @@ index cdab782..fe36a0e 100644
 +                            )
 +                            await asyncio.sleep(delay)
 +                            if not _check_redraw_still_valid(guard):
-+                                raise
++                                _raise_first_timeout_for_attempts(
++                                    exc, first_redraw_state.used
++                                )
 +                            first_redraw_state.commit()
 +                            auth_manager.current_prepared = None
 +                            auth_manager.pinned_ctx = None
@@ -1659,8 +1748,10 @@ index cdab782..fe36a0e 100644
 +                        (guard.end - guard.clock()) if guard is not None else None
 +                    )
 +                    target_model = normalized.model if normalized else model_path
++                    auto_continue_on = _auto_continue_enabled()
 +                    if (
-+                        is_missing_finish
++                        auto_continue_on
++                        and is_missing_finish
 +                        and wrapper.can_auto_continue(
 +                            finish_reason=last_raw_finish_reason,
 +                            error_status=error_status,
@@ -1695,7 +1786,8 @@ index cdab782..fe36a0e 100644
 +                        )
 +                        continue
 +                    if (
-+                        is_missing_finish
++                        auto_continue_on
++                        and is_missing_finish
 +                        and error_status is None
 +                        and wrapper.is_interrupted_finish(last_raw_finish_reason)
 +                        and not has_tools_or_media_emitted
@@ -1744,7 +1836,7 @@ index cdab782..fe36a0e 100644
                  except Exception as exc:
                      last_stream_error = exc
                      if (
-@@ -512,6 +1263,7 @@ def _build_gemini_streaming_response(
+@@ -512,6 +1355,7 @@ def _build_gemini_streaming_response(
                                  AccountRestrictedError,
                              ),
                          )
@@ -1752,7 +1844,7 @@ index cdab782..fe36a0e 100644
                          and not has_yielded_data
                      ):
                          target_m = normalized.model if normalized else model_path
-@@ -532,10 +1284,14 @@ def _build_gemini_streaming_response(
+@@ -532,10 +1376,14 @@ def _build_gemini_streaming_response(
                          model_path=model_path,
                          normalized_model=normalized.model if normalized else None,
                          request_ctx=request_ctx,
@@ -1768,7 +1860,7 @@ index cdab782..fe36a0e 100644
                      ):
                          ordinary_attempt += 1
                          auth_manager.current_prepared = None
-@@ -545,6 +1301,7 @@ def _build_gemini_streaming_response(
+@@ -545,6 +1393,7 @@ def _build_gemini_streaming_response(
  
              if not stream_completed and last_stream_error is not None:
                  raise last_stream_error
@@ -1776,7 +1868,7 @@ index cdab782..fe36a0e 100644
              target_model = normalized.model if normalized else model_path
              record_request_rotator_event(
                  "success",
-@@ -590,11 +1347,24 @@ def _build_gemini_streaming_response(
+@@ -590,11 +1439,24 @@ def _build_gemini_streaming_response(
                  response_id=latest_response_id,
              )
          except Exception as exc:
@@ -3229,16 +3321,18 @@ index 1e37059..fcc5da4 100644
                  logger.info(
                      "触发 Gemini 4 自动续写: model=%s, round=%d",
                      model,
-@@ -294,6 +403,8 @@ class StreamingGateway:
+@@ -294,6 +403,10 @@ class StreamingGateway:
                      continuation_round + 1,
                      total_output_limit,
                  )
++                if cumulative_usage:
++                    yield ("usage", dict(cumulative_usage))
 +                if guard:
 +                    guard.reset_round_deadline()
                  continue
  
              json_truncated = (
-@@ -301,14 +412,25 @@ class StreamingGateway:
+@@ -301,14 +414,25 @@ class StreamingGateway:
              )
              if is_terminal_wire_finish_reason(latest_finish_reason):
                  final_finish_reason = latest_finish_reason

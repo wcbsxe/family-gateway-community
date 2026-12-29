@@ -76,7 +76,12 @@ export const state = {
   playgroundController: null,
 
   // Member prefs race-safe state machine
-  groupPrefs: { retry_enabled: true, inject_enabled: true },
+  groupPrefs: {
+    retry_enabled: true,
+    inject_enabled: true,
+    first_token_redraw_enabled: true,
+    auto_continue_enabled: true,
+  },
   prefsState: 'idle', // 'idle' | 'loading' | 'ready' | 'saving' | 'error'
   prefsLoaded: false,
   prefsSeq: 0,
@@ -202,7 +207,12 @@ export function abortPrefsRequests() {
   state.prefsPostController = null;
   state.prefsLoaded = false;
   state.prefsState = 'idle';
-  state.groupPrefs = { retry_enabled: true, inject_enabled: true };
+  state.groupPrefs = {
+    retry_enabled: true,
+    inject_enabled: true,
+    first_token_redraw_enabled: true,
+    auto_continue_enabled: true,
+  };
 }
 
 export function clearSensitiveDOM() {

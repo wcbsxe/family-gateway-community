@@ -286,7 +286,12 @@ class RequestGuard:
         now = self.clock()
         if now >= self.end or (self.timer is not None and self.timer.expired()):
             return False
-        self.next_event = min(self.end, now + self.limits.first)
+        round_wait = max(
+            self.limits.first,
+            self.limits.idle,
+            self.limits.post_first_buffered or 0.0,
+        )
+        self.next_event = min(self.end, now + round_wait)
         self.counts = (0, 0)
         if self.timer is not None:
             self.timer.reschedule(min(self.end, self.next_event))
