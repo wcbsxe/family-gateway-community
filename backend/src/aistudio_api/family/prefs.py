@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import random
 import sqlite3
 import time
@@ -35,6 +36,9 @@ _S1_MAX_RETRIES = 1
 _S2_MAX_RETRIES = 2
 _TOTAL_MAX_RETRIES = 3
 _MIN_REMAINING_BUDGET_S = 15.0
+
+_DEFAULT_FIRST_TIMEOUT_MAX_REDRAWS = 2
+_FIRST_TIMEOUT_BACKOFF_S = (2.0, 3.0)
 
 _PRE_DISPATCH_PATTERNS = (
     "local proof minting failed",
@@ -421,3 +425,82 @@ class SilentRetryState:
             return None
         self.commit(decision[0])
         return decision
+
+
+def first_timeout_max_redraws() -> int:
+    """Read max first-token timeout redraw count from env (0 disables)."""
+    raw = os.environ.get("FAMILY_FIRST_TIMEOUT_MAX_REDRAWS")
+    if raw is None or not raw.strip():
+        return _DEFAULT_FIRST_TIMEOUT_MAX_REDRAWS
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return _DEFAULT_FIRST_TIMEOUT_MAX_REDRAWS
+    return max(0, value)
+
+
+class FirstTokenRedrawState:
+    """Per-request state machine for default-on first-token timeout redraws.
+
+    Applies to all members by default, gated only by ``group_retry_enabled``
+    (the admin group master switch), not by per-member ``retry_mode``.
+    """
+
+    def __init__(self, max_redraws: int | None = None) -> None:
+        self.max_redraws = (
+            first_timeout_max_redraws()
+            if max_redraws is None
+            else max(0, int(max_redraws))
+        )
+        self.used = 0
+
+    def plan(
+        self,
+        *,
+        seen: bool = False,
+        client_emitted: bool = False,
+        group_retry_enabled: bool = True,
+        remaining_budget_s: float | None = None,
+    ) -> float | None:
+        """Return short backoff delay (2.0s, 3.0s) if redraw is allowed, else None."""
+        if not group_retry_enabled or seen or client_emitted:
+            return None
+        if self.used >= self.max_redraws:
+            return None
+        delay = (
+            _FIRST_TIMEOUT_BACKOFF_S[self.used]
+            if self.used < len(_FIRST_TIMEOUT_BACKOFF_S)
+            else _FIRST_TIMEOUT_BACKOFF_S[-1]
+        )
+        if (
+            remaining_budget_s is not None
+            and remaining_budget_s <= delay + _MIN_REMAINING_BUDGET_S
+        ):
+            return None
+        return delay
+
+    def commit(self) -> int:
+        """Consume one redraw slot after post-sleep re-checks succeed."""
+        if self.used >= self.max_redraws:
+            raise ValueError("first-token redraw budget exhausted")
+        self.used += 1
+        return self.used
+
+    def decide(
+        self,
+        *,
+        seen: bool = False,
+        client_emitted: bool = False,
+        group_retry_enabled: bool = True,
+        remaining_budget_s: float | None = None,
+    ) -> float | None:
+        delay = self.plan(
+            seen=seen,
+            client_emitted=client_emitted,
+            group_retry_enabled=group_retry_enabled,
+            remaining_budget_s=remaining_budget_s,
+        )
+        if delay is None:
+            return None
+        self.commit()
+        return delay

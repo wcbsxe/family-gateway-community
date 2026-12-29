@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator
@@ -14,6 +15,7 @@ from fastapi import HTTPException
 from aistudio_api.api.schemas import (
     GeminiContent,
     GeminiGenerateContentRequest,
+    GeminiGenerationConfig,
     GeminiPart,
     GeminiTool,
 )
@@ -70,6 +72,22 @@ _INJECTED_REQUEST_IDS: set[int] = set()
 MAX_BYTES = 4 * 1024 * 1024
 CHUNK = 8192
 UPSTREAM_ROUND_LIMIT_SECONDS = 550.0
+MAX_AUTO_CONTINUES = 2
+MIN_PARTIAL_CHARS = 100
+AUTO_CONTINUE_MIN_BUDGET_S = 180.0
+OVERLAP_BUFFER_CHARS = 200
+OVERLAP_SEARCH_WINDOW_CHARS = 240
+MIN_OVERLAP_CHARS = 4
+CONTINUATION_PROMPT = (
+    "你刚才的回复因上游连接中断停在了末尾，请严格紧接最后一句继续写完，"
+    "保持原有语言、文风和格式，绝对不要重复、改写或总结已经写出的内容，也不要解释中断。"
+)
+PARTIAL_DELIVERY_NOTICE = (
+    "\n\n[提示：本轮回复因上游连接中断未能完整收尾，以上为已生成内容，可直接发送「继续」接写]"
+)
+_INTERRUPTED_SENTINELS = frozenset(
+    {"finish_reason_unspecified", "missing_finish", "stream_interrupted"}
+)
 TEXT_FINISH = ("1", "STOP", "2", "MAX_TOKENS")
 FINISH_ERRORS = {
     3: "上游触发安全限制",
@@ -134,6 +152,220 @@ def mark_result(reason: object) -> None:
             "valid_output" if code in ("1", "STOP")
             else "length" if code in TEXT_FINISH else "upstream_finish"
         )
+
+
+def max_auto_continues() -> int:
+    """Read max seamless auto-continuation rounds from env (0 disables)."""
+    raw = os.getenv("FAMILY_AUTO_CONTINUE_MAX")
+    if raw is None or not raw.strip():
+        return MAX_AUTO_CONTINUES
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return MAX_AUTO_CONTINUES
+    return max(0, value)
+
+
+def is_interrupted_finish(reason: object) -> bool:
+    """Return True only for missing/empty/zero/non-terminal interrupted markers."""
+    if isinstance(reason, bool):
+        return False
+    if is_terminal_wire_finish_reason(reason):
+        return False
+    if reason in (None, 0, "0", ""):
+        return True
+    if isinstance(reason, str):
+        return reason.strip().lower() in _INTERRUPTED_SENTINELS
+    return False
+
+
+def mark_partial_timeout() -> None:
+    """Record partial_timeout delivery on the active request usage ledger."""
+    if usage := current_usage.get():
+        usage.delivery = "partial_timeout"
+
+
+def can_auto_continue(
+    *,
+    finish_reason: object = None,
+    error_status: int | None = None,
+    partial_text: str = "",
+    thinking_only: bool = False,
+    in_tool_call: bool = False,
+    has_media: bool = False,
+    structured_output: bool = False,
+    mode: str = "native",
+    continues_used: int = 0,
+    max_continues: int | None = None,
+    remaining_budget_s: float | None = None,
+) -> bool:
+    """Enforce all 5 strict safety gates for in-memory seamless auto-continuation."""
+    if error_status is not None or not is_interrupted_finish(finish_reason):
+        return False
+    if thinking_only or not isinstance(partial_text, str):
+        return False
+    if len(partial_text.strip()) < MIN_PARTIAL_CHARS:
+        return False
+    if in_tool_call or has_media or structured_output:
+        return False
+    if mode not in ("native", "buffer", "wrap"):
+        return False
+    limit = max_auto_continues() if max_continues is None else max(0, max_continues)
+    if continues_used >= limit:
+        return False
+    if len(partial_text.encode("utf-8")) >= MAX_BYTES:
+        return False
+    return (
+        remaining_budget_s is None
+        or remaining_budget_s >= AUTO_CONTINUE_MIN_BUDGET_S
+    )
+
+
+def build_continuation_request(
+    orig_req: GeminiGenerateContentRequest,
+    partial_text: str,
+    bare_model: str,
+) -> GeminiGenerateContentRequest:
+    """Build a non-mutating LOW-thinking continuation request without duplicate injection."""
+    _ = bare_model.removeprefix("models/")
+    new_contents = [
+        *orig_req.contents,
+        GeminiContent(role="model", parts=[GeminiPart(text=partial_text)]),
+        GeminiContent(role="user", parts=[GeminiPart(text=CONTINUATION_PROMPT)]),
+    ]
+    cfg = orig_req.generationConfig
+    if cfg is not None and isinstance(cfg.thinkingConfig, dict):
+        updated_tc = dict(cfg.thinkingConfig)
+        for key in (
+            "thinkingLevel",
+            "thinking_level",
+            "level",
+            "thinkingBudget",
+            "thinking_budget",
+            "budget",
+            "mode",
+        ):
+            updated_tc.pop(key, None)
+        updated_tc["thinkingLevel"] = "LOW"
+    else:
+        updated_tc = {"thinkingLevel": "LOW"}
+    if cfg is not None:
+        updated_cfg = cfg.model_copy(update={"thinkingConfig": updated_tc})
+    else:
+        updated_cfg = GeminiGenerationConfig(thinkingConfig=updated_tc)
+    updates: dict[str, object] = {
+        "contents": new_contents,
+        "generationConfig": updated_cfg,
+        "familyComplete": False,
+    }
+    if _is_wrap_tool_request(orig_req):
+        updates["tools"] = None
+        updates["toolConfig"] = None
+    out = orig_req.model_copy(update=updates)
+    _mark_prompt_injected(out)
+    logger.info("family_auto_continue=build partial_chars=%d", len(partial_text))
+    return out
+
+
+def _longest_suffix_prefix_overlap(tail: str, incoming: str) -> int:
+    limit = min(len(tail), len(incoming))
+    for n in range(limit, MIN_OVERLAP_CHARS - 1, -1):
+        if tail.endswith(incoming[:n]):
+            return n
+    return 0
+
+
+def trim_continuation_overlap(accumulated: str, incoming: str) -> str:
+    """Strip exact suffix/prefix overlap (>=4 chars) within the last 240 chars.
+
+    Exact match is checked first. Only when there is no exact match and
+    ``incoming`` begins with whitespace, leading whitespace is skipped solely
+    if the text immediately following it matches a suffix of ``accumulated``
+    with length >= 4 chars; otherwise ``incoming`` is returned unchanged.
+    """
+    if not accumulated or not incoming:
+        return incoming
+    tail = accumulated[-OVERLAP_SEARCH_WINDOW_CHARS:]
+    exact = _longest_suffix_prefix_overlap(tail, incoming)
+    if exact:
+        return incoming[exact:]
+    stripped = incoming.lstrip()
+    if stripped and len(stripped) != len(incoming):
+        ws_overlap = _longest_suffix_prefix_overlap(tail, stripped)
+        if ws_overlap:
+            return stripped[ws_overlap:]
+    return incoming
+
+
+class ContinuationOverlapFilter:
+    """Buffers up to 200 leading chars of a continuation to strip overlap once."""
+
+    def __init__(self, accumulated: str, buffer_chars: int = OVERLAP_BUFFER_CHARS):
+        self._accumulated = accumulated
+        self._buffer_chars = max(0, buffer_chars)
+        self._buf: list[str] = []
+        self._buf_len = 0
+        self._done = False
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        if self._done or self._buffer_chars == 0 or not self._accumulated:
+            self._done = True
+            return chunk
+        self._buf.append(chunk)
+        self._buf_len += len(chunk)
+        if self._buf_len < self._buffer_chars:
+            return ""
+        self._done = True
+        combined = "".join(self._buf)
+        self._buf.clear()
+        self._buf_len = 0
+        return trim_continuation_overlap(self._accumulated, combined)
+
+    def flush(self) -> str:
+        if self._done:
+            return ""
+        self._done = True
+        if not self._buf:
+            return ""
+        combined = "".join(self._buf)
+        self._buf.clear()
+        self._buf_len = 0
+        return trim_continuation_overlap(self._accumulated, combined)
+
+
+def merge_continuation_usage(
+    base: dict[str, object] | None,
+    addition: dict[str, object] | None,
+) -> dict[str, object] | None:
+    """Sum token counts across continuation rounds without mutating inputs."""
+    if not base and not addition:
+        return None
+    if not base:
+        return dict(addition) if addition else None
+    if not addition:
+        return dict(base)
+    merged = dict(base)
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens"):
+        b_val = base.get(key)
+        a_val = addition.get(key)
+        b_int = b_val if type(b_val) is int else None
+        a_int = a_val if type(a_val) is int else None
+        if b_int is not None or a_int is not None:
+            merged[key] = (b_int or 0) + (a_int or 0)
+    b_det = base.get("completion_tokens_details")
+    a_det = addition.get("completion_tokens_details")
+    if isinstance(b_det, dict) or isinstance(a_det, dict):
+        b_d = b_det if isinstance(b_det, dict) else {}
+        a_d = a_det if isinstance(a_det, dict) else {}
+        det_merged = dict(b_d)
+        for key in ("reasoning_tokens", "visible_tokens"):
+            bv = b_d.get(key) if type(b_d.get(key)) is int else 0
+            av = a_d.get(key) if type(a_d.get(key)) is int else 0
+            det_merged[key] = bv + av
+        merged["completion_tokens_details"] = det_merged
+    return merged
 
 
 def _normalize_tail(req: GeminiGenerateContentRequest) -> GeminiGenerateContentRequest:
@@ -502,6 +734,9 @@ class Buffer:
         self.fragments: list[str] = []
         self.calls: dict[str, str] = {}
 
+    def plain_text(self) -> str:
+        return "".join(self.plain)
+
     def charge(self, text: str) -> None:
         self.size += len(text.encode("utf-8"))
         if self.size > MAX_BYTES:
@@ -635,8 +870,17 @@ def complete_parts(
 
 
 async def complete_events(
-    events: AsyncIterator[tuple[str, object]], mode: Mode
+    events: AsyncIterator[tuple[str, object]],
+    mode: Mode,
+    *,
+    partial_sink: list[str] | None = None,
 ) -> AsyncGenerator[tuple[str, object]]:
+    """Validate and optionally buffer stream events.
+
+    If ``partial_sink`` is provided, raw visible ``body`` text chunks are
+    appended to it in memory as they arrive so callers can preserve progress
+    after mid-stream interruptions.
+    """
     started = time.monotonic()
     if mode == "native":
         valid = finished = saw_thinking = False
@@ -651,9 +895,12 @@ async def complete_events(
                 finished = True
             elif kind == "thinking" and bool(value):
                 saw_thinking = True
-            elif (kind == "body" and isinstance(value, str) and value.strip()) or (
-                kind in ("tool_calls", "images", "candidate_part") and value
-            ):
+            elif kind == "body" and isinstance(value, str):
+                if partial_sink is not None:
+                    partial_sink.append(value)
+                if value.strip():
+                    valid = True
+            elif kind in ("tool_calls", "images", "candidate_part") and value:
                 valid = True
             elif kind == "done" and not finished:
                 check_finish(
@@ -696,6 +943,8 @@ async def complete_events(
         elif kind == "body" and isinstance(value, str):
             buf.charge(value)
             buf.plain.append(value)
+            if partial_sink is not None:
+                partial_sink.append(value)
             if mode == "buffer":
                 pending.append((kind, value))
         elif mode == "buffer":

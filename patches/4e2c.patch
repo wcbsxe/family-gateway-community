@@ -22,7 +22,7 @@ index 8aac1eb..a602b8e 100644
  pydantic==2.12.5
  uvicorn>=0.30.0
 diff --git a/src/aistudio_api/api/app.py b/src/aistudio_api/api/app.py
-index 3cf7f62..944ca02 100644
+index 3cf7f62..63487d8 100644
 --- a/src/aistudio_api/api/app.py
 +++ b/src/aistudio_api/api/app.py
 @@ -22,6 +22,7 @@ from aistudio_api.application.background_tasks import (
@@ -47,11 +47,10 @@ index 3cf7f62..944ca02 100644
      account_service = account_service_mod.AccountService(account_store)
      runtime_state.account_service = account_service
 +    _app.state.family = configured_family(account_service)
-
+ 
      rotator = account_rotator.init_rotator(account_store)
      runtime_state.rotator = rotator
-@@ -89,7 +93,8 @@ async def lifespan(_app: FastAPI):
-             account_store,
+@@ -90,6 +94,7 @@ async def lifespan(_app: FastAPI):
              account_service,
              rotator,
              client,
@@ -81,53 +80,22 @@ index 3cf7f62..944ca02 100644
 +)
  app.include_router(models_router, dependencies=[Depends(require_api_key)])
  app.include_router(live_router)
-
-diff --git a/src/aistudio_api/application/background_tasks.py b/src/aistudio_api/application/background_tasks.py
---- a/src/aistudio_api/application/background_tasks.py
-+++ b/src/aistudio_api/application/background_tasks.py
-@@ -127,6 +127,7 @@ async def cookie_rotation_loop(
-     rotator: AccountRotator,
-     client: AIStudioClient,
-     *,
-+    family: object | None = None,
-     sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
- ) -> None:
-     """后台定时轮换账号滚动 Cookie (__Secure-1PSIDTS / SIDCC)，间隔 7 分钟。"""
-@@ -162,9 +163,18 @@ async def cookie_rotation_loop(
-                             continue
-                         seen_anchors.add(session_key)
-                     before_ts = cdict.get("__Secure-1PSIDTS", "")
-+                    if family is not None:
-+                        fc = getattr(family, "clients", None)
-+                        target_session = (
-+                            fc[acc.id].session
-+                            if isinstance(fc, dict) and acc.id in fc
-+                            else None
-+                        )
-+                    else:
-+                        target_session = client.session
-                     rot_res = await account_service.rotate_account_cookies(
-                         acc.id,
--                        client.session,
-+                        target_session,
-                         client=rot_client,
-                         respect_backoff=True,
-                     )
+ 
 diff --git a/src/aistudio_api/api/dependencies.py b/src/aistudio_api/api/dependencies.py
 index dc3a071..5465d15 100644
 --- a/src/aistudio_api/api/dependencies.py
 +++ b/src/aistudio_api/api/dependencies.py
 @@ -7,6 +7,7 @@ import secrets
  from fastapi import HTTPException, Request
-
+ 
  from aistudio_api.config import settings
 +from aistudio_api.family.sessions import current
  from aistudio_api.infrastructure.gateway.client import AIStudioClient
  from aistudio_api.infrastructure.utils.logger import get_logger
-
+ 
 @@ -115,6 +116,8 @@ def require_api_key(request: Request) -> None:
-
-
+ 
+ 
  def get_client() -> AIStudioClient:
 +    if route := current.get():
 +        return route.client
@@ -148,7 +116,7 @@ index 50926cf..0da0d22 100644
 +    console_dump = allow_dump and is_dump_requests_enabled()
 +    file_dump = allow_dump and is_dump_to_file_enabled()
      dump_enabled = console_dump or file_dump
-
+ 
      req_id = ""
 diff --git a/src/aistudio_api/api/responses.py b/src/aistudio_api/api/responses.py
 index 160ba33..fbf19fd 100644
@@ -181,7 +149,7 @@ index f9357c8..248a249 100644
 +from aistudio_api.family.sessions import current
  from aistudio_api.infrastructure.gateway.client import AIStudioClient
  from aistudio_api.infrastructure.utils.logger import get_logger
-
+ 
 @@ -45,6 +46,8 @@ router = APIRouter()
  def _expand_cached_request(
      req: GeminiGenerateContentRequest,
@@ -210,8 +178,8 @@ index f3a639f..ba970d4 100644
 --- a/src/aistudio_api/api/schemas.py
 +++ b/src/aistudio_api/api/schemas.py
 @@ -271,6 +271,7 @@ class GeminiSafetySetting(BaseModel):
-
-
+ 
+ 
  class GeminiGenerateContentRequest(BaseModel):
 +    familyComplete: bool = False
      contents: list[GeminiContent]
@@ -256,19 +224,19 @@ index de95330..1ebe754 100644
 +++ b/src/aistudio_api/application/account_orchestrator.py
 @@ -3,10 +3,13 @@
  from __future__ import annotations
-
+ 
  import asyncio
 +import math
  import time
 +from datetime import datetime, timedelta, timezone
-
+ 
  from aistudio_api.api.state import runtime_state
 -from aistudio_api.domain.errors import QuotaErrorInfo
 +from aistudio_api.domain.errors import MAX_COOLDOWN_SECONDS, QuotaErrorInfo
 +from aistudio_api.family.sessions import current as family_route
  from aistudio_api.infrastructure.gateway.session import GatewaySession, SessionContext
  from aistudio_api.infrastructure.utils.logger import get_logger
-
+ 
 @@ -150,6 +153,8 @@ async def try_switch_account(
  ) -> bool:
      """尝试切换到下一个对目标 model 可用的账号。防止并发级联切号。"""
@@ -276,12 +244,12 @@ index de95330..1ebe754 100644
 +    if family_route.get() is not None:
 +        return False
      entry_time = time.time()
-
+ 
      from aistudio_api.infrastructure.account.cookie_parser import normalize_benefit_tier
 @@ -461,6 +466,32 @@ def _raise_no_available_account_error(
      raise HTTPException(503, detail="No available accounts for this request.")
-
-
+ 
+ 
 +def quota_message(model: str | None, wait: float, unit: str, dimension: str) -> str:
 +    reason = "当前额度受限"
 +    if unit == "day":
@@ -312,7 +280,7 @@ index de95330..1ebe754 100644
      attempt: int, model: str | None = None
  ) -> SessionContext | None:
 @@ -469,8 +500,35 @@ async def ensure_active_account(
-
+ 
      account_svc = runtime_state.account_service
      rotator = runtime_state.rotator
 -    current = account_svc.get_active_account() if account_svc else None
@@ -345,7 +313,7 @@ index de95330..1ebe754 100644
 +            raise HTTPException(503, "绑定账号暂不可用，请联系管理员")
 +        return ctx
 +    current = account_svc.get_active_account() if account_svc else None
-
+ 
      # 核心拦截：检测目标模型是否为 Paid 模型且当前账号层级不满足要求
      if allowed_tiers:
 @@ -563,6 +621,8 @@ def record_rotator_event(
@@ -362,7 +330,7 @@ index 9a312f4..161fdc7 100644
 --- a/src/aistudio_api/application/account_rotator.py
 +++ b/src/aistudio_api/application/account_rotator.py
 @@ -4,6 +4,7 @@ from __future__ import annotations
-
+ 
  import asyncio
  import json
 +import math
@@ -371,7 +339,7 @@ index 9a312f4..161fdc7 100644
  from datetime import UTC, datetime, timedelta
 @@ -11,7 +12,12 @@ from typing import TYPE_CHECKING
  from zoneinfo import ZoneInfo
-
+ 
  from aistudio_api.config import resolve_rotator_state_file, settings
 -from aistudio_api.domain.errors import QuotaErrorInfo
 +from aistudio_api.domain.errors import (
@@ -385,8 +353,8 @@ index 9a312f4..161fdc7 100644
      normalize_model_name,
 @@ -29,6 +35,40 @@ if TYPE_CHECKING:
  logger = get_logger("rotator")
-
-
+ 
+ 
 +def _is_valid_cooldown_seconds(seconds: object, now: float) -> bool:
 +    if not isinstance(seconds, (int, float)) or isinstance(seconds, bool):
 +        return False
@@ -433,7 +401,7 @@ index 9a312f4..161fdc7 100644
      last_limit_value: int | None = None
      last_limit_unit: str = ""
 @@ -101,9 +142,25 @@ class AccountModelDailyStats:
-
+ 
          def _as_float(v: object) -> float:
              try:
 -                return float(str(v)) if v is not None else 0.0
@@ -456,7 +424,7 @@ index 9a312f4..161fdc7 100644
 +            logger.warning("忽略异常持久化冷却截止时间，已重置为可用状态")
 +            cooldown_until = 0.0
 +            last_limit_retry_after = None
-
+ 
          return cls(
              requests=_as_int(data.get("requests")),
 @@ -116,8 +173,9 @@ class AccountModelDailyStats:
@@ -479,7 +447,7 @@ index 9a312f4..161fdc7 100644
 -            else None,
 +            last_limit_retry_after=last_limit_retry_after,
          )
-
+ 
  @dataclass
 @@ -191,13 +247,14 @@ class AccountStats:
              preserved: dict[str, AccountModelDailyStats] = {}
@@ -500,7 +468,7 @@ index 9a312f4..161fdc7 100644
                          last_limit_unit=m_stats.last_limit_unit,
 @@ -244,15 +301,41 @@ class AccountStats:
          self._check_date_reset(current_la)
-
+ 
          global_stats = self.daily_models.get("general")
 -        if global_stats and global_stats.cooldown_until > now:
 +        if (
@@ -519,7 +487,7 @@ index 9a312f4..161fdc7 100644
 +                    and m_stats.cooldown_until > now
 +                ):
                      return False
-
+ 
          return True
 +    def cooldown_reason(self, model: str | None) -> tuple[str, str]:
 +        """取当前阻塞此模型最久的额度池，包含账号全局冷却。"""
@@ -604,7 +572,7 @@ index 9a312f4..161fdc7 100644
 +            entry.last_limit_retry_after = None
 +            if not entry.drip_mode:
 +                entry.rate_limited = 0
-
+ 
          if usage:
              pt = int(str(usage.get("prompt_tokens") or 0))
 @@ -344,23 +433,30 @@ class AccountStats:
@@ -641,13 +609,13 @@ index 9a312f4..161fdc7 100644
 -                m_stats.last_limit_retry_after = quota_info.retry_after_seconds
 +            if valid_retry_after is not None:
 +                m_stats.last_limit_retry_after = valid_retry_after
-
+ 
          rot_cfg = get_configured_rotator_settings()
          cooldowns = rot_cfg["cooldowns"]
 @@ -370,14 +466,10 @@ class AccountStats:
          cd_drip = float(str(cooldowns["rate_limited_drip"]))
          cd_drip_ext = float(str(cooldowns["rate_limited_drip_extended"]))
-
+ 
 -        explicit_retry = (
 -            quota_info.retry_after_seconds
 -            if quota_info is not None
@@ -682,7 +650,7 @@ index 9a312f4..161fdc7 100644
 @@ -458,6 +559,12 @@ class AccountStats:
          """仅清除 403 认证错误惩罚，保留按模型的 429 冷却与登录失效标记。"""
          self.auth_errors = 0
-
+ 
 +    def clear_session_expired(self) -> None:
 +        """仅清除登录态失效与 403 认证惩罚，保留按模型的 429 冷却与限流计数。"""
 +        self.auth_errors = 0
@@ -693,7 +661,7 @@ index 9a312f4..161fdc7 100644
          """清除冷却锁定；仅在全账户重置 (model=None) 时清除认证惩罚与失效锁定。"""
          if model:
 @@ -509,9 +616,10 @@ class AccountStats:
-
+ 
          def _as_float(v: object) -> float:
              try:
 -                return float(str(v)) if v is not None else 0.0
@@ -701,7 +669,7 @@ index 9a312f4..161fdc7 100644
              except (ValueError, TypeError):
                  return 0.0
 +            return val if math.isfinite(val) else 0.0
-
+ 
          raw_daily = data.get("daily_models")
          daily_models: dict[str, AccountModelDailyStats] = {}
 @@ -545,7 +653,16 @@ class AccountStats:
@@ -753,7 +721,7 @@ index 9a312f4..161fdc7 100644
 @@ -1117,6 +1232,14 @@ class AccountRotator:
          logger.error("账号 %s 登录态失效，已隔离", account_id)
          self.save_state()
-
+ 
 +    def clear_session_expired(self, account_id: str) -> None:
 +        """仅清除指定账号的登录失效与认证错误标记，保留全部模型 429 冷却。"""
 +        if account_id not in self._stats:
@@ -766,7 +734,7 @@ index 9a312f4..161fdc7 100644
          """清除指定账号的 429 锁定。"""
          if account_id not in self._stats:
 diff --git a/src/aistudio_api/application/api_service_gemini.py b/src/aistudio_api/application/api_service_gemini.py
-index cdab782..192712c 100644
+index cdab782..fe36a0e 100644
 --- a/src/aistudio_api/application/api_service_gemini.py
 +++ b/src/aistudio_api/application/api_service_gemini.py
 @@ -5,10 +5,11 @@ from __future__ import annotations
@@ -775,12 +743,12 @@ index cdab782..192712c 100644
  import time
 -from contextlib import aclosing
 +from contextlib import AsyncExitStack, aclosing
-
+ 
  from fastapi import HTTPException
 -from fastapi.responses import StreamingResponse
 +from fastapi.responses import JSONResponse, StreamingResponse
 +from starlette.types import Send
-
+ 
  from aistudio_api.api.response_models import (
      GeminiCandidateResponse,
 @@ -34,6 +35,7 @@ from aistudio_api.api.sse import (
@@ -791,16 +759,21 @@ index cdab782..192712c 100644
  from aistudio_api.application.account_orchestrator import (
      MAX_RETRIES,
      ensure_active_account,
-@@ -66,8 +68,20 @@ from aistudio_api.domain.errors import (
+@@ -66,8 +68,25 @@ from aistudio_api.domain.errors import (
      TransportError,
  )
  from aistudio_api.domain.models import ThoughtSignatureEvent
 +from aistudio_api.family.prefs import (
 +    EffectivePrefs,
++    FirstTokenRedrawState,
 +    SilentRetryState,
 +    get_effective_prefs,
 +)
-+from aistudio_api.family.request_guard import RequestGuard, limits_for
++from aistudio_api.family.request_guard import (
++    FirstTokenTimeoutError,
++    RequestGuard,
++    limits_for,
++)
 +from aistudio_api.family.sessions import current as family_route
 +from aistudio_api.family.usage import current_usage
  from aistudio_api.infrastructure.config import is_gemini4_model
@@ -812,10 +785,17 @@ index cdab782..192712c 100644
  from aistudio_api.infrastructure.gateway.session import SessionContext
  from aistudio_api.infrastructure.gateway.wire_parser import (
      is_terminal_wire_finish_reason,
-@@ -84,6 +98,18 @@ def _effective_max_retries() -> int:
+@@ -84,6 +103,61 @@ def _effective_max_retries() -> int:
      return get_max_retries()
-
-
+ 
+ 
++def _limits_for_model(req: GeminiGenerateContentRequest, model_path: str):
++    try:
++        return limits_for(req, model=model_path)
++    except TypeError:
++        return limits_for(req)
++
++
 +def _current_family_prefs() -> EffectivePrefs | None:
 +    route = family_route.get()
 +    usage_record = current_usage.get()
@@ -828,10 +808,46 @@ index cdab782..192712c 100644
 +        return None
 +
 +
++def _group_retry_enabled() -> bool:
++    prefs = _current_family_prefs()
++    return True if prefs is None else prefs.group_retry_enabled
++
++
++def _finish_attempt_outcome(outcome: str) -> None:
++    usage = current_usage.get()
++    if usage is not None and usage.pending:
++        usage.outcome = outcome
++        usage.finish("unknown")
++
++
++def _check_redraw_still_valid(guard: RequestGuard | None) -> bool:
++    route_active = family_route.get()
++    usage = current_usage.get()
++    if route_active is not None and usage is not None:
++        route_active.checked_context(runtime_state.account_service)
++        still_active = usage.db.execute(
++            "SELECT 1 FROM bindings b JOIN slots s ON s.id=b.slot "
++            "WHERE b.version=? AND b.ended_ns IS NULL AND s.paused=0",
++            (route_active.binding.version,),
++        ).fetchone()
++        if not still_active:
++            return False
++        if not get_effective_prefs(usage.db, route_active.binding.member).group_retry_enabled:
++            return False
++    elif not _group_retry_enabled():
++        return False
++    if guard is not None:
++        if guard.seen or guard.end - guard.clock() <= 15.0:
++            return False
++        if not guard.reset_first_deadline():
++            return False
++    return True
++
++
  async def handle_attempt_exception(
      exc: Exception,
      *,
-@@ -95,6 +121,9 @@ async def handle_attempt_exception(
+@@ -95,6 +169,9 @@ async def handle_attempt_exception(
      endpoint: str = "generateContent",
      stream: bool = False,
      duration_ms: float = 0.0,
@@ -841,7 +857,7 @@ index cdab782..192712c 100644
  ) -> bool:
      return await _handle_attempt_exception(
          exc,
-@@ -108,6 +137,9 @@ async def handle_attempt_exception(
+@@ -108,6 +185,9 @@ async def handle_attempt_exception(
          duration_ms=duration_ms,
          switch_account=try_switch_account,
          record_event=record_rotator_event,
@@ -849,9 +865,9 @@ index cdab782..192712c 100644
 +        seq_before_attempt=seq_before_attempt,
 +        client_emitted=client_emitted,
      )
-
-
-@@ -115,9 +147,11 @@ async def _do_generate_content(
+ 
+ 
+@@ -115,9 +195,11 @@ async def _do_generate_content(
      model_path: str,
      req: GeminiGenerateContentRequest,
      client: AIStudioClient,
@@ -863,7 +879,7 @@ index cdab782..192712c 100644
      max_retries = _effective_max_retries()
      total_attempts = max_retries + AUTH_403_MAX_RETRIES
      ordinary_attempt = 0
-@@ -128,6 +162,8 @@ async def _do_generate_content(
+@@ -128,6 +210,8 @@ async def _do_generate_content(
          normalized = None
          request_ctx: SessionContext | None = None
          attempt_start = time.perf_counter()
@@ -872,9 +888,9 @@ index cdab782..192712c 100644
          try:
              normalized = normalize_gemini_request(req, model_path)
              ensured_ctx = await ensure_active_account(attempt, model=model_path)
-@@ -162,6 +198,11 @@ async def _do_generate_content(
+@@ -162,6 +246,11 @@ async def _do_generate_content(
              auth_manager.current_prepared = None
-
+ 
              raw_fr = output.candidates[0].finish_reason if output.candidates else None
 +            cand = output.candidates[0] if output.candidates else None
 +            parts = cand.parts if cand else []
@@ -884,7 +900,7 @@ index cdab782..192712c 100644
              if is_gemini4_model(
                  normalized.model
              ) and not is_terminal_wire_finish_reason(raw_fr):
-@@ -202,13 +243,12 @@ async def _do_generate_content(
+@@ -202,13 +291,12 @@ async def _do_generate_content(
                  pt,
                  ct,
              )
@@ -899,7 +915,7 @@ index cdab782..192712c 100644
                                  function_name_map=normalized.function_name_map,
                              ),
                          ),
-@@ -220,9 +260,11 @@ async def _do_generate_content(
+@@ -220,9 +308,11 @@ async def _do_generate_content(
                  modelVersion=normalized.model,
                  responseId=output.response_id or None,
              )
@@ -912,7 +928,7 @@ index cdab782..192712c 100644
                  exc,
                  (
                      SessionExpiredError,
-@@ -247,9 +289,13 @@ async def _do_generate_content(
+@@ -247,9 +337,13 @@ async def _do_generate_content(
                  model_path=model_path,
                  normalized_model=normalized.model if normalized else None,
                  request_ctx=request_ctx,
@@ -926,7 +942,7 @@ index cdab782..192712c 100644
              ):
                  ordinary_attempt += 1
                  auth_manager.current_prepared = None
-@@ -269,11 +315,40 @@ async def handle_gemini_generate_content(
+@@ -269,11 +363,42 @@ async def handle_gemini_generate_content(
      *,
      stream: bool,
  ):
@@ -951,7 +967,9 @@ index cdab782..192712c 100644
 +        req, model_path, stream=stream, prefs=_current_family_prefs()
 +    )
 +    if usage_record:
-+        guard = RequestGuard(limits_for(req), stream=stream, buffered=mode != "native")
++        guard = RequestGuard(
++            _limits_for_model(req, model_path), stream=stream, buffered=mode != "native"
++        )
      if stream:
          return _build_gemini_streaming_response(
 -            client=client, req=req, model_path=model_path
@@ -969,10 +987,10 @@ index cdab782..192712c 100644
      try:
          return await asyncio.wait_for(asyncio.shield(gen_task), timeout=10.0)
      except asyncio.CancelledError:
-@@ -317,11 +392,70 @@ async def handle_gemini_generate_content(
+@@ -317,12 +442,159 @@ async def handle_gemini_generate_content(
          )
-
-
+ 
+ 
 +class _GeminiStreamResponse(RequestStreamingResponse):
 +    """New API drops Gemini errors inside a 200 stream. Check the first event only."""
 +
@@ -1003,11 +1021,14 @@ index cdab782..192712c 100644
 +        await super().stream_response(send)
 +
 +
-+async def _guarded_stream(source, guard: RequestGuard):
++async def _guarded_stream(source, guard: RequestGuard, *, own_watch: bool = True):
 +    async with aclosing(source):
 +        try:
 +            while True:
-+                async with guard.watch():
++                if own_watch:
++                    async with guard.watch():
++                        chunk = await anext(source, None)
++                else:
 +                    chunk = await anext(source, None)
 +                if chunk is None:
 +                    return
@@ -1021,7 +1042,9 @@ index cdab782..192712c 100644
 +            usage = current_usage.get()
 +            if usage and usage.pending and usage.outcome == "unknown":
 +                usage.outcome = (
-+                    "rate_limited"
++                    "first_token_timeout"
++                    if getattr(exc, "first_token_timeout", False)
++                    else "rate_limited"
 +                    if exc.status_code == 429
 +                    else "timeout"
 +                    if exc.status_code == 504
@@ -1038,30 +1061,199 @@ index cdab782..192712c 100644
 +    mode: wrapper.Mode = "native",
 +    guard: RequestGuard | None = None,
  ) -> StreamingResponse:
++    async def _run_guarded(coro):
++        if guard is None:
++            return await coro
++        async with guard.watch():
++            return await coro
++
++    def _finish_partial_timeout(
++        *,
++        target_model: str,
++        request_ctx: SessionContext | None,
++        cumulative_usage: dict[str, object] | None,
++        elapsed_total_ms: float,
++        ttft_ms: float | None,
++        latest_response_id: str | None,
++        effective_mode: wrapper.Mode,
++        continues_used: int,
++        accumulated_text: str,
++        emitted_body_chars: int = 0,
++    ) -> list[str]:
++        chunks: list[str] = []
++        if effective_mode != "native":
++            remaining_text = accumulated_text[emitted_body_chars:]
++            for i in range(0, len(remaining_text), wrapper.CHUNK):
++                part = remaining_text[i : i + wrapper.CHUNK]
++                chunk = format_sse_event(
++                    "body",
++                    part,
++                    model_version=target_model,
++                    response_id=latest_response_id,
++                )
++                if chunk:
++                    chunks.append(chunk)
++        notice_chunk = format_sse_event(
++            "body",
++            wrapper.PARTIAL_DELIVERY_NOTICE,
++            model_version=target_model,
++            response_id=latest_response_id,
++        )
++        if notice_chunk:
++            chunks.append(notice_chunk)
++        wrapper.mark_partial_timeout()
++        record_request_rotator_event(
++            "success",
++            model=target_model,
++            request_ctx=request_ctx,
++            usage=cumulative_usage,
++            record_event=record_rotator_event,
++        )
++        runtime_state.record(
++            target_model,
++            "success",
++            usage=cumulative_usage,
++            finish_reason="MAX_TOKENS",
++        )
++        record_call_history(
++            endpoint="streamGenerateContent",
++            model=target_model,
++            status="success",
++            http_status=200,
++            request_ctx=request_ctx,
++            stream=True,
++            duration_ms=elapsed_total_ms,
++            ttft_ms=ttft_ms,
++            usage=cumulative_usage,
++            finish_reason="MAX_TOKENS",
++        )
++        logger.info(
++            "family_partial_timeout model=%s mode=%s continues=%d partial_chars=%d",
++            target_model,
++            effective_mode,
++            continues_used,
++            len(accumulated_text),
++        )
++        chunks.append(
++            format_sse_usage(
++                cumulative_usage,
++                finish_reason="MAX_TOKENS",
++                model_version=target_model,
++                response_id=latest_response_id,
++            )
++        )
++        return chunks
++
      async def stream_with_retries():
          normalized = None
-@@ -342,6 +476,7 @@ def _build_gemini_streaming_response(
+         request_ctx: SessionContext | None = None
+@@ -333,34 +605,76 @@ def _build_gemini_streaming_response(
+                 model_path,
+                 len(req.contents),
+             )
++            orig_req = req
++            current_req = req
++            effective_mode: wrapper.Mode = mode
+             final_usage: dict[str, object] | None = None
++            cumulative_usage: dict[str, object] | None = None
+             final_finish_reason: str = "STOP"
+             latest_response_id: str | None = None
+             buffered_thought_sig: ThoughtSignatureEvent | str | None = None
+             saw_terminal_finish_reason = False
++            has_yielded_data = False
+             stream_completed = False
              ttft_ms: float | None = None
              last_stream_error: Exception | None = None
              auth_manager = Auth403RetryManager()
 +            retry_state = SilentRetryState()
++            first_redraw_state = FirstTokenRedrawState()
              max_retries = _effective_max_retries()
-             total_attempts = max_retries + AUTH_403_MAX_RETRIES
+-            total_attempts = max_retries + AUTH_403_MAX_RETRIES
++            max_auto_continue_rounds = wrapper.max_auto_continues()
++            total_attempts = (
++                max_retries
++                + AUTH_403_MAX_RETRIES
++                + first_redraw_state.max_redraws
++                + max_auto_continue_rounds
++                + 1
++            )
              ordinary_attempt = 0
-@@ -356,6 +491,8 @@ def _build_gemini_streaming_response(
++            continues_used = 0
++            in_auto_continue = False
++            accumulated_parts: list[str] = []
++            emitted_body_chars = 0
++            has_tools_or_media_emitted = False
++            cfg = orig_req.generationConfig
++            structured_output = bool(
++                cfg is not None
++                and (
++                    cfg.responseSchema is not None
++                    or cfg.responseMimeType not in (None, "text/plain")
++                    or cfg.responseModalities not in (None, [], ["TEXT"])
++                    or cfg.imageConfig is not None
++                    or cfg.speechConfig is not None
++                    or cfg.videoConfig is not None
++                )
++            )
+             for stream_attempt in range(total_attempts):
+-                if ordinary_attempt >= max_retries:
++                if ordinary_attempt >= max_retries and not in_auto_continue:
+                     break
+-                has_yielded_data = False
+                 last_stream_error = None
+                 final_usage = None
++                round_usage: dict[str, object] | None = None
+                 final_finish_reason = "STOP"
+-                latest_response_id = None
++                last_raw_finish_reason: object = None
++                saw_thinking_this_round = False
++                round_sink: list[str] = []
++                round_yielded_body = False
++                overlap_filter = (
++                    wrapper.ContinuationOverlapFilter("".join(accumulated_parts))
++                    if in_auto_continue
++                    else None
++                )
                  buffered_thought_sig = None
                  saw_terminal_finish_reason = False
                  attempt_start = time.perf_counter()
+-                ttft_ms = None
 +                usage_now = current_usage.get()
 +                seq_before_attempt = usage_now.seq if usage_now else 0
-                 ttft_ms = None
++                if not in_auto_continue:
++                    ttft_ms = None
                  try:
-                     normalized = normalize_gemini_request(req, model_path)
-@@ -380,20 +517,32 @@ def _build_gemini_streaming_response(
+-                    normalized = normalize_gemini_request(req, model_path)
+-                    ensured_ctx = await ensure_active_account(
+-                        stream_attempt, model=model_path
++                    normalized = normalize_gemini_request(current_req, model_path)
++                    ensured_ctx = await _run_guarded(
++                        ensure_active_account(stream_attempt, model=model_path)
+                     )
+                     effective_ctx = auth_manager.resolve_pinned_context(client) or (
+                         ensured_ctx
+@@ -371,29 +685,78 @@ def _build_gemini_streaming_response(
+                     request_account(request_ctx)
+                     force_recreate = auth_manager.force_recreate_signer
+                     auth_manager.force_recreate_signer = False
+-                    prepared = await prepare_content_request(
+-                        client,
+-                        normalized,
+-                        auth_manager.current_prepared,
+-                        force_recreate_signer=force_recreate,
+-                        ctx=effective_ctx,
++                    prepared = await _run_guarded(
++                        prepare_content_request(
++                            client,
++                            normalized,
++                            auth_manager.current_prepared,
++                            force_recreate_signer=force_recreate,
++                            ctx=effective_ctx,
++                        )
                      )
                      request_ctx = prepared.ctx or effective_ctx
                      auth_manager.current_prepared = prepared
-+                    if mode != "native":
++                    if effective_mode != "native":
 +                        prepared.strict_finish = True
                      async with aclosing(
                          client.stream_generate_content(
@@ -1072,20 +1264,55 @@ index cdab782..192712c 100644
 -                            events
 -                        ):
 +                    ) as events, AsyncExitStack() as cleanup:
++                        async def _tap_events(raw_events, _mode=effective_mode):
++                            nonlocal round_usage, last_raw_finish_reason
++                            nonlocal has_tools_or_media_emitted
++                            nonlocal saw_thinking_this_round, latest_response_id
++                            async for ev_kind, ev_val in raw_events:
++                                if ev_kind == "usage" and isinstance(ev_val, dict):
++                                    round_usage = ev_val
++                                elif ev_kind == "finish_reason":
++                                    last_raw_finish_reason = ev_val
++                                elif ev_kind == "thinking" and bool(ev_val):
++                                    saw_thinking_this_round = True
++                                elif (
++                                    ev_kind
++                                    in (
++                                        "tool_calls",
++                                        "images",
++                                        "reasoning_images",
++                                        "candidate_part",
++                                    )
++                                    and ev_val
++                                    and not (_mode == "wrap" and ev_kind == "tool_calls")
++                                ):
++                                    has_tools_or_media_emitted = True
++                                elif ev_kind == "response_id" and ev_val:
++                                    latest_response_id = str(ev_val)
++                                yield ev_kind, ev_val
++
++                        tapped = _tap_events(events)
 +                        delivery = (
-+                            wrapper.complete_events(events, mode)
-+                            if mode != "native" or current_usage.get() is not None
-+                            else events
++                            wrapper.complete_events(
++                                tapped, effective_mode, partial_sink=round_sink
++                            )
++                            if effective_mode != "native"
++                            or current_usage.get() is not None
++                            else tapped
 +                        )
 +                        ticks = iter_events_with_keepalive(delivery)
 +                        # 在关闭原始上游前，先回收心跳期间仍在等待的读取任务。
 +                        cleanup.push_async_callback(ticks.aclose)
-+                        async for event_type, text in ticks:
++                        while True:
++                            ev_item = await _run_guarded(anext(ticks, None))
++                            if ev_item is None:
++                                break
++                            event_type, text = ev_item
                              if event_type == "_keepalive":
 -                                yield ": keepalive\n\n"
 +                                # New API pings its client before receiving headers. Sending
 +                                # our own 200 here would hide subsequent Gemini errors.
-+                                if mode == "native" and has_yielded_data:
++                                if effective_mode == "native" and has_yielded_data:
 +                                    yield ": keepalive\n\n"
                                  continue
                              if event_type == "usage":
@@ -1095,31 +1322,443 @@ index cdab782..192712c 100644
                                  if is_terminal_wire_finish_reason(text):
                                      saw_terminal_finish_reason = True
                                      final_finish_reason = (
-@@ -500,6 +649,8 @@ def _build_gemini_streaming_response(
+@@ -404,6 +767,8 @@ def _build_gemini_streaming_response(
+                             elif event_type == "response_id":
+                                 latest_response_id = str(text)
+                             elif event_type == "thought_signature":
++                                if in_auto_continue and effective_mode != "native":
++                                    continue
+                                 if buffered_thought_sig:
+                                     chunk = format_sse_event(
+                                         "thought_signature",
+@@ -422,6 +787,19 @@ def _build_gemini_streaming_response(
+                             elif event_type == "done":
+                                 continue
+                             else:
++                                if event_type == "body" and isinstance(text, str):
++                                    if effective_mode != "native" and not round_yielded_body:
++                                        round_yielded_body = True
++                                        round_sink.clear()
++                                    if overlap_filter is not None:
++                                        text = overlap_filter.feed(text)
++                                        if not text:
++                                            continue
++                                    accumulated_parts.append(text)
++                                    if in_auto_continue and effective_mode != "native":
++                                        continue
++                                elif in_auto_continue and effective_mode != "native":
++                                    continue
+                                 attach_sig: str | None = (
+                                     str(buffered_thought_sig)
+                                     if buffered_thought_sig
+@@ -478,8 +856,26 @@ def _build_gemini_streaming_response(
+                                             ttft_ms,
+                                         )
+                                     has_yielded_data = True
++                                    if event_type == "body" and isinstance(text, str):
++                                        emitted_body_chars += len(text)
+                                     yield chunk
+-                    if buffered_thought_sig:
++                    if overlap_filter is not None:
++                        tail_text = overlap_filter.flush()
++                        if tail_text:
++                            accumulated_parts.append(tail_text)
++                            if effective_mode == "native":
++                                tail_chunk = format_sse_event(
++                                    "body",
++                                    tail_text,
++                                    model_version=normalized.model,
++                                    response_id=latest_response_id,
++                                )
++                                if tail_chunk:
++                                    has_yielded_data = True
++                                    yield tail_chunk
++                    if buffered_thought_sig and not (
++                        in_auto_continue and effective_mode != "native"
++                    ):
+                         chunk = format_sse_event(
+                             "thought_signature",
+                             buffered_thought_sig,
+@@ -497,9 +893,364 @@ def _build_gemini_streaming_response(
+                         raise TransportError(
+                             "Gemini 4 stream ended without a terminal finish_reason (incomplete response)"
+                         )
++                    cumulative_usage = wrapper.merge_continuation_usage(
++                        cumulative_usage, final_usage or round_usage
++                    )
++                    final_usage = cumulative_usage
++                    if in_auto_continue and effective_mode != "native":
++                        merged_text = "".join(accumulated_parts)[emitted_body_chars:]
++                        for i in range(0, len(merged_text), wrapper.CHUNK):
++                            part = merged_text[i : i + wrapper.CHUNK]
++                            merged_chunk = format_sse_event(
++                                "body",
++                                part,
++                                model_version=normalized.model,
++                                response_id=latest_response_id,
++                            )
++                            if merged_chunk:
++                                has_yielded_data = True
++                                emitted_body_chars += len(part)
++                                yield merged_chunk
                      auth_manager.current_prepared = None
                      stream_completed = True
                      break
-+                except wrapper.DeliveryError:
++                except HTTPException as exc:
++                    if isinstance(exc, wrapper.DeliveryError):
++                        if (
++                            effective_mode != "native"
++                            and round_sink
++                            and not round_yielded_body
++                        ):
++                            raw_round_text = "".join(round_sink)
++                            if overlap_filter is not None:
++                                trimmed = overlap_filter.feed(
++                                    raw_round_text
++                                ) + overlap_filter.flush()
++                            else:
++                                trimmed = raw_round_text
++                            if trimmed:
++                                accumulated_parts.append(trimmed)
++                        elif overlap_filter is not None:
++                            tail_text = overlap_filter.flush()
++                            if tail_text:
++                                accumulated_parts.append(tail_text)
++                                if effective_mode == "native":
++                                    tail_chunk = format_sse_event(
++                                        "body",
++                                        tail_text,
++                                        model_version=normalized.model
++                                        if normalized
++                                        else model_path,
++                                        response_id=latest_response_id,
++                                    )
++                                    if tail_chunk:
++                                        has_yielded_data = True
++                                        yield tail_chunk
++                        cumulative_usage = wrapper.merge_continuation_usage(
++                            cumulative_usage, round_usage
++                        )
++                        partial_now = "".join(accumulated_parts)
++                        usage_now_err = current_usage.get()
++                        is_missing_finish = (
++                            getattr(usage_now_err, "delivery", None) == "missing_finish"
++                            or "缺少结束标记" in str(exc.detail)
++                            or "已被上游中断" in str(exc.detail)
++                        )
++                        thinking_only = (
++                            saw_thinking_this_round and not partial_now.strip()
++                        )
++                        remaining_s = (
++                            (guard.end - guard.clock()) if guard is not None else None
++                        )
++                        target_model = normalized.model if normalized else model_path
++                        if (
++                            is_missing_finish
++                            and wrapper.can_auto_continue(
++                                finish_reason=last_raw_finish_reason,
++                                error_status=None,
++                                partial_text=partial_now,
++                                thinking_only=thinking_only,
++                                in_tool_call=has_tools_or_media_emitted,
++                                has_media=has_tools_or_media_emitted,
++                                structured_output=structured_output,
++                                mode=effective_mode,
++                                continues_used=continues_used,
++                                max_continues=max_auto_continue_rounds,
++                                remaining_budget_s=remaining_s,
++                            )
++                            and (guard is None or guard.reset_round_deadline())
++                        ):
++                            _finish_attempt_outcome("stream_interrupted")
++                            continues_used += 1
++                            in_auto_continue = True
++                            if effective_mode == "wrap":
++                                effective_mode = "buffer"
++                            current_req = wrapper.build_continuation_request(
++                                orig_req, partial_now, target_model
++                            )
++                            auth_manager.current_prepared = None
++                            auth_manager.pinned_ctx = None
++                            logger.info(
++                                "family_auto_continue_start round=%d model=%s mode=%s partial_chars=%d",
++                                continues_used,
++                                target_model,
++                                effective_mode,
++                                len(partial_now),
++                            )
++                            continue
++                        if (
++                            is_missing_finish
++                            and wrapper.is_interrupted_finish(last_raw_finish_reason)
++                            and not has_tools_or_media_emitted
++                            and not structured_output
++                            and len(partial_now.strip()) >= wrapper.MIN_PARTIAL_CHARS
++                        ):
++                            _finish_attempt_outcome("stream_interrupted")
++                            for out_chunk in _finish_partial_timeout(
++                                target_model=target_model,
++                                request_ctx=request_ctx,
++                                cumulative_usage=cumulative_usage,
++                                elapsed_total_ms=(
++                                    time.perf_counter() - stream_start_time
++                                )
++                                * 1000,
++                                ttft_ms=ttft_ms,
++                                latest_response_id=latest_response_id,
++                                effective_mode=effective_mode,
++                                continues_used=continues_used,
++                                accumulated_text=partial_now,
++                                emitted_body_chars=emitted_body_chars,
++                            ):
++                                yield out_chunk
++                            return
++                        raise
++                    if exc.status_code == 504:
++                        if (
++                            effective_mode != "native"
++                            and round_sink
++                            and not round_yielded_body
++                        ):
++                            raw_round_text = "".join(round_sink)
++                            if overlap_filter is not None:
++                                trimmed = overlap_filter.feed(
++                                    raw_round_text
++                                ) + overlap_filter.flush()
++                            else:
++                                trimmed = raw_round_text
++                            if trimmed:
++                                accumulated_parts.append(trimmed)
++                        elif overlap_filter is not None:
++                            tail_text = overlap_filter.flush()
++                            if tail_text:
++                                accumulated_parts.append(tail_text)
++                                if effective_mode == "native":
++                                    tail_chunk = format_sse_event(
++                                        "body",
++                                        tail_text,
++                                        model_version=normalized.model
++                                        if normalized
++                                        else model_path,
++                                        response_id=latest_response_id,
++                                    )
++                                    if tail_chunk:
++                                        has_yielded_data = True
++                                        yield tail_chunk
++                        cumulative_usage = wrapper.merge_continuation_usage(
++                            cumulative_usage, round_usage
++                        )
++                        partial_now = "".join(accumulated_parts)
++                        is_first_tok = bool(getattr(exc, "first_token_timeout", False))
++                        timeout_outcome = (
++                            "first_token_timeout" if is_first_tok else "timeout"
++                        )
++                        if (
++                            in_auto_continue
++                            and not has_tools_or_media_emitted
++                            and not structured_output
++                            and len(partial_now.strip()) >= wrapper.MIN_PARTIAL_CHARS
++                            and wrapper.is_interrupted_finish(last_raw_finish_reason)
++                        ):
++                            _finish_attempt_outcome(timeout_outcome)
++                            target_model = (
++                                normalized.model if normalized else model_path
++                            )
++                            for out_chunk in _finish_partial_timeout(
++                                target_model=target_model,
++                                request_ctx=request_ctx,
++                                cumulative_usage=cumulative_usage,
++                                elapsed_total_ms=(
++                                    time.perf_counter() - stream_start_time
++                                )
++                                * 1000,
++                                ttft_ms=ttft_ms,
++                                latest_response_id=latest_response_id,
++                                effective_mode=effective_mode,
++                                continues_used=continues_used,
++                                accumulated_text=partial_now,
++                                emitted_body_chars=emitted_body_chars,
++                            ):
++                                yield out_chunk
++                            return
++                        if isinstance(exc, FirstTokenTimeoutError):
++                            _finish_attempt_outcome("first_token_timeout")
++                            last_stream_error = exc
++                            remaining_s = (
++                                (guard.end - guard.clock())
++                                if guard is not None
++                                else None
++                            )
++                            delay = first_redraw_state.plan(
++                                seen=bool(guard and guard.seen),
++                                client_emitted=has_yielded_data,
++                                group_retry_enabled=_group_retry_enabled(),
++                                remaining_budget_s=remaining_s,
++                            )
++                            if delay is None:
++                                raise
++                            if guard is not None and not guard.extend_for_backoff(
++                                delay
++                            ):
++                                raise
++                            logger.info(
++                                "family_first_token_redraw next=%d wait_s=%.1f model=%s",
++                                first_redraw_state.used + 1,
++                                delay,
++                                normalized.model if normalized else model_path,
++                            )
++                            await asyncio.sleep(delay)
++                            if not _check_redraw_still_valid(guard):
++                                raise
++                            first_redraw_state.commit()
++                            auth_manager.current_prepared = None
++                            auth_manager.pinned_ctx = None
++                            continue
++                    raise
++                except TransportError as exc:
++                    if (
++                        effective_mode != "native"
++                        and round_sink
++                        and not round_yielded_body
++                    ):
++                        raw_round_text = "".join(round_sink)
++                        if overlap_filter is not None:
++                            trimmed = overlap_filter.feed(
++                                raw_round_text
++                            ) + overlap_filter.flush()
++                        else:
++                            trimmed = raw_round_text
++                        if trimmed:
++                            accumulated_parts.append(trimmed)
++                    elif overlap_filter is not None:
++                        tail_text = overlap_filter.flush()
++                        if tail_text:
++                            accumulated_parts.append(tail_text)
++                            if effective_mode == "native":
++                                tail_chunk = format_sse_event(
++                                    "body",
++                                    tail_text,
++                                    model_version=normalized.model
++                                    if normalized
++                                    else model_path,
++                                    response_id=latest_response_id,
++                                )
++                                if tail_chunk:
++                                    has_yielded_data = True
++                                    yield tail_chunk
++                    cumulative_usage = wrapper.merge_continuation_usage(
++                        cumulative_usage, round_usage
++                    )
++                    partial_now = "".join(accumulated_parts)
++                    error_status = exc.status if type(exc.status) is int else None
++                    is_missing_finish = error_status is None
++                    thinking_only = (
++                        saw_thinking_this_round and not partial_now.strip()
++                    )
++                    remaining_s = (
++                        (guard.end - guard.clock()) if guard is not None else None
++                    )
++                    target_model = normalized.model if normalized else model_path
++                    if (
++                        is_missing_finish
++                        and wrapper.can_auto_continue(
++                            finish_reason=last_raw_finish_reason,
++                            error_status=error_status,
++                            partial_text=partial_now,
++                            thinking_only=thinking_only,
++                            in_tool_call=has_tools_or_media_emitted,
++                            has_media=has_tools_or_media_emitted,
++                            structured_output=structured_output,
++                            mode=effective_mode,
++                            continues_used=continues_used,
++                            max_continues=max_auto_continue_rounds,
++                            remaining_budget_s=remaining_s,
++                        )
++                        and (guard is None or guard.reset_round_deadline())
++                    ):
++                        _finish_attempt_outcome("stream_interrupted")
++                        continues_used += 1
++                        in_auto_continue = True
++                        if effective_mode == "wrap":
++                            effective_mode = "buffer"
++                        current_req = wrapper.build_continuation_request(
++                            orig_req, partial_now, target_model
++                        )
++                        auth_manager.current_prepared = None
++                        auth_manager.pinned_ctx = None
++                        logger.info(
++                            "family_auto_continue_start round=%d model=%s mode=%s partial_chars=%d",
++                            continues_used,
++                            target_model,
++                            effective_mode,
++                            len(partial_now),
++                        )
++                        continue
++                    if (
++                        is_missing_finish
++                        and error_status is None
++                        and wrapper.is_interrupted_finish(last_raw_finish_reason)
++                        and not has_tools_or_media_emitted
++                        and not structured_output
++                        and len(partial_now.strip()) >= wrapper.MIN_PARTIAL_CHARS
++                    ):
++                        _finish_attempt_outcome("stream_interrupted")
++                        for out_chunk in _finish_partial_timeout(
++                            target_model=target_model,
++                            request_ctx=request_ctx,
++                            cumulative_usage=cumulative_usage,
++                            elapsed_total_ms=(
++                                time.perf_counter() - stream_start_time
++                            )
++                            * 1000,
++                            ttft_ms=ttft_ms,
++                            latest_response_id=latest_response_id,
++                            effective_mode=effective_mode,
++                            continues_used=continues_used,
++                            accumulated_text=partial_now,
++                            emitted_body_chars=emitted_body_chars,
++                        ):
++                            yield out_chunk
++                        return
++                    last_stream_error = exc
++                    if await handle_attempt_exception(
++                        exc,
++                        attempt=ordinary_attempt,
++                        model_path=model_path,
++                        normalized_model=normalized.model if normalized else None,
++                        request_ctx=request_ctx,
++                        # Buffered data can already have incurred usage. Do not replay.
++                        has_yielded_data=has_yielded_data or effective_mode != "native",
++                        endpoint="streamGenerateContent",
++                        stream=True,
++                        duration_ms=(time.perf_counter() - attempt_start) * 1000,
++                        silent_retry_state=retry_state,
++                        seq_before_attempt=seq_before_attempt,
++                        client_emitted=has_yielded_data,
++                    ):
++                        ordinary_attempt += 1
++                        auth_manager.current_prepared = None
++                        auth_manager.pinned_ctx = None
++                        continue
 +                    raise
                  except Exception as exc:
                      last_stream_error = exc
                      if (
-@@ -512,7 +663,7 @@ def _build_gemini_streaming_response(
+@@ -512,6 +1263,7 @@ def _build_gemini_streaming_response(
                                  AccountRestrictedError,
                              ),
                          )
--                        and not has_yielded_data
-+                        and mode == "native" and not has_yielded_data
++                        and effective_mode == "native"
+                         and not has_yielded_data
                      ):
                          target_m = normalized.model if normalized else model_path
-                         if await auth_manager.handle_403(
-@@ -532,10 +683,14 @@ def _build_gemini_streaming_response(
+@@ -532,10 +1284,14 @@ def _build_gemini_streaming_response(
                          model_path=model_path,
                          normalized_model=normalized.model if normalized else None,
                          request_ctx=request_ctx,
 -                        has_yielded_data=has_yielded_data,
 +                        # Buffered data can already have incurred usage. Do not replay.
-+                        has_yielded_data=has_yielded_data or mode != "native",
++                        has_yielded_data=has_yielded_data or effective_mode != "native",
                          endpoint="streamGenerateContent",
                          stream=True,
                          duration_ms=(time.perf_counter() - attempt_start) * 1000,
@@ -1129,15 +1768,15 @@ index cdab782..192712c 100644
                      ):
                          ordinary_attempt += 1
                          auth_manager.current_prepared = None
-@@ -545,6 +700,7 @@ def _build_gemini_streaming_response(
-
+@@ -545,6 +1301,7 @@ def _build_gemini_streaming_response(
+ 
              if not stream_completed and last_stream_error is not None:
                  raise last_stream_error
 +            wrapper.mark_result(final_finish_reason)
              target_model = normalized.model if normalized else model_path
              record_request_rotator_event(
                  "success",
-@@ -590,12 +746,22 @@ def _build_gemini_streaming_response(
+@@ -590,11 +1347,24 @@ def _build_gemini_streaming_response(
                  response_id=latest_response_id,
              )
          except Exception as exc:
@@ -1146,7 +1785,9 @@ index cdab782..192712c 100644
 +            usage = current_usage.get()
 +            if usage and usage.pending and usage.outcome == "unknown":
 +                usage.outcome = (
-+                    "rate_limited"
++                    "first_token_timeout"
++                    if getattr(exc, "first_token_timeout", False)
++                    else "rate_limited"
 +                    if code == 429
 +                    else "timeout"
 +                    if code == 504
@@ -1154,24 +1795,155 @@ index cdab782..192712c 100644
 +                )
 +            logger.warning("stream_error status=%d category=%s", code, category)
              yield format_sse_error(exc)
-
+ 
 -    return RequestStreamingResponse(
 -        stream_with_retries(),
--        media_type="text/event-stream",
 +    source = stream_with_retries()
 +    return _GeminiStreamResponse(
-+        _guarded_stream(source, guard) if guard else source, media_type="text/event-stream"
++        _guarded_stream(source, guard, own_watch=False) if guard else source,
+         media_type="text/event-stream",
      )
-
-
+ 
+diff --git a/src/aistudio_api/application/background_tasks.py b/src/aistudio_api/application/background_tasks.py
+index c4e5cd9..9813a40 100644
+--- a/src/aistudio_api/application/background_tasks.py
++++ b/src/aistudio_api/application/background_tasks.py
+@@ -127,6 +127,7 @@ async def cookie_rotation_loop(
+     rotator: AccountRotator,
+     client: AIStudioClient,
+     *,
++    family: object | None = None,
+     sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+ ) -> None:
+     """后台定时轮换账号滚动 Cookie (__Secure-1PSIDTS / SIDCC)，间隔 7 分钟。"""
+@@ -162,9 +163,18 @@ async def cookie_rotation_loop(
+                             continue
+                         seen_anchors.add(session_key)
+                     before_ts = cdict.get("__Secure-1PSIDTS", "")
++                    if family is not None:
++                        fc = getattr(family, "clients", None)
++                        target_session = (
++                            fc[acc.id].session
++                            if isinstance(fc, dict) and acc.id in fc
++                            else None
++                        )
++                    else:
++                        target_session = client.session
+                     rot_res = await account_service.rotate_account_cookies(
+                         acc.id,
+-                        client.session,
++                        target_session,
+                         client=rot_client,
+                         respect_backoff=True,
+                     )
+diff --git a/src/aistudio_api/application/error_classifier.py b/src/aistudio_api/application/error_classifier.py
+index 84e25e8..e382936 100644
+--- a/src/aistudio_api/application/error_classifier.py
++++ b/src/aistudio_api/application/error_classifier.py
+@@ -11,14 +11,18 @@ from aistudio_api.api.state import runtime_state
+ from aistudio_api.domain.errors import (
+     AistudioError,
+     AuthError,
++    QuotaErrorInfo,
+     RegionNotSupportedError,
+     RequestError,
+     SessionExpiredError,
+     StaleSessionError,
+     TransportError,
+     UsageLimitExceeded,
++    has_minute_quota_marker,
+     parse_upstream_grpc_error,
+ )
++from aistudio_api.family.friendly_errors import humanize_error
++from aistudio_api.family.sessions import current
+ 
+ SHORT_RATE_LIMIT_COOLDOWN_SECONDS = 600
+ 
+@@ -100,14 +104,35 @@ def is_daily_quota_message(message: str) -> bool:
+     lowered = (message or "").casefold()
+     if any(
+         marker in lowered
+-        for marker in ("daily", "per day", "per_day", "perday", "try again tomorrow")
++        for marker in (
++            "daily",
++            "per day",
++            "per_day",
++            "perday",
++            "/day",
++            "try again tomorrow",
++        )
+     ):
+         return True
++    if has_minute_quota_marker(lowered):
++        return False
+     return "usage limit" in lowered and (
+         "resets in" in lowered or "hour" in lowered or "day" in lowered
+     )
+ 
+ 
++def resolve_is_daily_quota(
++    quota_info: QuotaErrorInfo | None, upstream_detail: str
++) -> bool:
++    """统一基于结构化周期与兼容文字规则解析最终日限判定，避免旧文字规则覆盖明确分钟周期。"""
++    if quota_info is not None:
++        if quota_info.is_daily or quota_info.unit == "day":
++            return True
++        if quota_info.unit == "minute":
++            return False
++    return is_daily_quota_message(upstream_detail)
++
++
+ def active_account_cooldown_remaining(account_id: str | None, model: str) -> float:
+     """查询账号在目标模型上的剩余冷却秒数，用于区分瞬时 RPM 限流与日配额耗尽。"""
+     if not account_id:
+@@ -124,7 +149,7 @@ def active_account_cooldown_remaining(account_id: str | None, model: str) -> flo
+         return 0.0
+ 
+ 
+-def classify_gemini_error_payload(exc: Exception) -> tuple[int, str, str]:
++def _classify_gemini_error_payload_raw(exc: Exception) -> tuple[int, str, str]:
+     """Extract standard Gemini HTTP status code, message, and status string from an exception."""
+     if isinstance(exc, SessionExpiredError):
+         return (
+@@ -154,6 +179,8 @@ def classify_gemini_error_payload(exc: Exception) -> tuple[int, str, str]:
+             _HTTP_STATUS_MAP.get(status, "INTERNAL" if status >= 500 else "UNKNOWN"),
+         )
+     if isinstance(exc, RequestError):
++        if exc.status == 204:
++            return 502, "上游未返回有效内容，本次请求已结束，请稍后重试。", "UNAVAILABLE"
+         status = exc.status if exc.status > 0 else 500
+         clean_msg = clean_upstream_error_message(str(exc))
+         return (
+@@ -162,7 +189,20 @@ def classify_gemini_error_payload(exc: Exception) -> tuple[int, str, str]:
+             _HTTP_STATUS_MAP.get(status, "INTERNAL" if status >= 500 else "UNKNOWN"),
+         )
+     if isinstance(exc, TransportError):
+-        return 502, str(exc), "UNAVAILABLE"
++        status = (
++            exc.status
++            if type(exc.status) is int and 400 <= exc.status < 600
++            else 502
++        )
++        return status, str(exc), _HTTP_STATUS_MAP.get(status, "UNAVAILABLE")
+     if isinstance(exc, AistudioError):
+         return 500, str(exc), "INTERNAL"
+     return 500, str(exc), "INTERNAL"
++
++
++def classify_gemini_error_payload(exc: Exception) -> tuple[int, str, str]:
++    """Extract Gemini error payload; humanize English upstream text for family requests."""
++    status, message, status_str = _classify_gemini_error_payload_raw(exc)
++    if current.get() is not None:
++        return status, humanize_error(status, message), status_str
++    return status, message, status_str
 diff --git a/src/aistudio_api/application/retry_executor.py b/src/aistudio_api/application/retry_executor.py
 index e06ef9c..3a26336 100644
 --- a/src/aistudio_api/application/retry_executor.py
 +++ b/src/aistudio_api/application/retry_executor.py
 @@ -2,6 +2,9 @@
-
+ 
  from __future__ import annotations
-
+ 
 +import asyncio
 +import json
 +import math
@@ -1369,7 +2141,7 @@ index e06ef9c..3a26336 100644
          if not has_yielded_data:
 @@ -515,32 +659,78 @@ async def handle_attempt_exception(
          ) from exc
-
+ 
      if isinstance(exc, SessionExpiredError):
 -        if not has_yielded_data and account_svc is not None and active_acc is not None:
 +        is_family = family_route.get() is not None
@@ -1478,7 +2250,7 @@ index e06ef9c..3a26336 100644
 +                if session_state is None:
 +                    session_state = "uncertain"
                  logger.debug("401 Cookie 轮换探测异常: %s", rot_err)
-
+ 
          if not is_request_generation_current(request_ctx):
 -            return True
 +            if not has_yielded_data:
@@ -1579,7 +2351,7 @@ index e06ef9c..3a26336 100644
          raise HTTPException(
 @@ -797,7 +1049,8 @@ async def handle_attempt_exception(
          ) from exc
-
+ 
      if (
 -        isinstance(exc, RequestError)
 +        route_active is None
@@ -1589,7 +2361,7 @@ index e06ef9c..3a26336 100644
          and attempt < max_retries - 1
 @@ -808,7 +1061,8 @@ async def handle_attempt_exception(
          return True
-
+ 
      if (
 -        is_transient_rpc_error(exc)
 +        route_active is None
@@ -1599,7 +2371,7 @@ index e06ef9c..3a26336 100644
      ):
 @@ -821,7 +1075,7 @@ async def handle_attempt_exception(
          return True
-
+ 
      if is_transport_error(exc):
 -        if not has_yielded_data and attempt < max_retries - 1:
 +        if route_active is None and not has_yielded_data and attempt < max_retries - 1:
@@ -1637,7 +2409,7 @@ index e06ef9c..3a26336 100644
 -            502, detail={"message": str(exc), "type": "upstream_error"}
 +            http_status, detail={"message": str(exc), "type": "upstream_error"}
          ) from exc
-
+ 
      if isinstance(exc, RequestError):
          clean_msg = clean_upstream_error_message(str(exc))
          status_code = exc.status if exc.status > 0 else 500
@@ -1676,6 +2448,230 @@ index e06ef9c..3a26336 100644
                  logger.warning(
                      "上游临时服务端错误 (HTTP %d)，切换账号重试 (%d/%d): %s",
                      status_code,
+diff --git a/src/aistudio_api/domain/errors.py b/src/aistudio_api/domain/errors.py
+index 80ad7bb..d763e0f 100644
+--- a/src/aistudio_api/domain/errors.py
++++ b/src/aistudio_api/domain/errors.py
+@@ -2,11 +2,13 @@
+ 
+ from __future__ import annotations
+ 
+-import contextlib
+ import json
++import math
+ import re
+ import time
+ from dataclasses import dataclass
++from datetime import UTC, datetime, timedelta, timezone
++from email.utils import parsedate_to_datetime
+ 
+ 
+ class AistudioError(Exception):
+@@ -73,6 +75,10 @@ class RequestError(AistudioError):
+ class TransportError(RuntimeError):
+     """Upstream HTTP or WAA proof transport failure before completion."""
+ 
++    def __init__(self, message: str = "", *, status: int | None = None) -> None:
++        self.status = status
++        super().__init__(message)
++
+ 
+ GRPC_CODE_TO_HTTP: dict[int, int] = {
+     1: 499,  # CANCELLED
+@@ -288,6 +294,81 @@ def _extract_grpc_details(raw_response: str) -> tuple[float | None, dict[str, st
+     return retry_secs, metadata
+ 
+ 
++_RETRY_AFTER_DIGITS_RE = re.compile(r"^[0-9]+$")
++MAX_RETRY_AFTER_HEADER_SECONDS: float = 48 * 3600.0
++MAX_COOLDOWN_SECONDS: float = 7 * 86_400.0
++_BEIJING_TZ = timezone(timedelta(hours=8))
++_MINUTE_QUOTA_MARKERS = (
++    "per minute",
++    "per_minute",
++    "perminute",
++    "per_min",
++    "/min",
++    "requests per minute",
++    "tokens per minute",
++)
++
++
++def has_minute_quota_marker(text: str) -> bool:
++    """Return True if text explicitly names a per-minute quota period."""
++    lowered = (text or "").casefold()
++    return any(marker in lowered for marker in _MINUTE_QUOTA_MARKERS)
++
++
++def _is_valid_body_retry_after(seconds: object, now: float) -> bool:
++    if not isinstance(seconds, (int, float)) or isinstance(seconds, bool):
++        return False
++    val = float(seconds)
++    return (
++        math.isfinite(val)
++        and 0.0 < val <= MAX_COOLDOWN_SECONDS
++        and is_representable_timestamp(now + val)
++    )
++
++
++def is_representable_timestamp(ts: float) -> bool:
++    """Return True if a finite timestamp converts cleanly to UTC and Beijing datetimes."""
++    if not isinstance(ts, (int, float)) or isinstance(ts, bool):
++        return False
++    val = float(ts)
++    if not math.isfinite(val):
++        return False
++    try:
++        datetime.fromtimestamp(val, tz=UTC)
++        datetime.fromtimestamp(val, tz=_BEIJING_TZ)
++    except (OverflowError, OSError, ValueError):
++        return False
++    return True
++
++
++def _parse_retry_after_header(value: str | None) -> float | None:
++    if not isinstance(value, str):
++        return None
++    raw = value.strip()
++    if not raw or len(raw) > 128:
++        return None
++    now = time.time()
++    if _RETRY_AFTER_DIGITS_RE.fullmatch(raw):
++        secs_int = int(raw)
++        if secs_int <= 0 or secs_int > MAX_RETRY_AFTER_HEADER_SECONDS:
++            return None
++        secs = float(secs_int)
++        return secs if is_representable_timestamp(now + secs) else None
++    try:
++        dt = parsedate_to_datetime(raw)
++        if dt is None:
++            return None
++        if dt.tzinfo is None:
++            dt = dt.replace(tzinfo=UTC)
++        target_ts = dt.timestamp()
++    except (TypeError, ValueError, IndexError, OverflowError, OSError):
++        return None
++    delta = target_ts - now
++    if not math.isfinite(delta) or delta <= 0 or delta > MAX_RETRY_AFTER_HEADER_SECONDS:
++        return None
++    return delta if is_representable_timestamp(now + delta) else None
++
++
+ def parse_quota_error_info(
+     raw_msg: str,
+     raw_body: str = "",
+@@ -323,22 +404,42 @@ def parse_quota_error_info(
+         if m_desc:
+             description = m_desc.group(1).strip()
+ 
+-    retry_after_seconds: float | None = retry_from_details
++    now = time.time()
++    body_retry_after_seconds: float | None = (
++        float(retry_from_details)
++        if _is_valid_body_retry_after(retry_from_details, now)
++        else None
++    )
++    fallback_reset_ts_seconds: float | None = (
++        float(retry_from_details)
++        if body_retry_after_seconds is None
++        and "reset_timestamp" in meta
++        and isinstance(retry_from_details, (int, float))
++        and not isinstance(retry_from_details, bool)
++        and math.isfinite(retry_from_details)
++        and retry_from_details > 0
++        and is_representable_timestamp(now + float(retry_from_details))
++        else None
++    )
+     has_long_duration_unit = False
+-    if retry_after_seconds is None:
++    if body_retry_after_seconds is None:
+         m_retry = _RETRY_IN_RE.search(text)
+         if m_retry:
+-            retry_after_seconds = _parse_duration_seconds(
++            parsed_retry = _parse_duration_seconds(
+                 float(m_retry.group(1)), m_retry.group(2)
+             )
+-    if retry_after_seconds is None:
+-        nat_secs, has_long_duration_unit = _parse_natural_duration_seconds(text)
+-        if nat_secs is not None:
+-            retry_after_seconds = nat_secs
++            if _is_valid_body_retry_after(parsed_retry, now):
++                body_retry_after_seconds = parsed_retry
++    if body_retry_after_seconds is None:
++        nat_secs, nat_long = _parse_natural_duration_seconds(text)
++        if _is_valid_body_retry_after(nat_secs, now):
++            body_retry_after_seconds = float(nat_secs)
++            has_long_duration_unit = nat_long
++    retry_after_seconds: float | None = body_retry_after_seconds
+     if retry_after_seconds is None and retry_after_header:
+-        raw_hdr = retry_after_header.strip()
+-        with contextlib.suppress(ValueError):
+-            retry_after_seconds = float(raw_hdr)
++        retry_after_seconds = _parse_retry_after_header(retry_after_header)
++    if retry_after_seconds is None and fallback_reset_ts_seconds is not None:
++        retry_after_seconds = fallback_reset_ts_seconds
+ 
+     quota_unit_meta = meta.get("quota_unit", "")
+     quota_period_meta = meta.get("quota_period", "")
+@@ -355,22 +456,11 @@ def parse_quota_error_info(
+ 
+     is_minute_marker = (
+         "perminute" in quota_period_meta.casefold()
+-        or any(
+-            marker in haystack
+-            for marker in (
+-                "per minute",
+-                "per_minute",
+-                "perminute",
+-                "per_min",
+-                "/min",
+-                "requests per minute",
+-                "tokens per minute",
+-            )
+-        )
++        or has_minute_quota_marker(haystack)
+     )
+-    is_daily = (
++    has_explicit_daily_marker = (
+         "perday" in quota_period_meta.casefold()
+-        or "reset_timestamp" in meta
++        or ("reset_timestamp" in meta and not is_minute_marker)
+         or (
+             meta.get("gemini_error_details") == "1"
+             and bool(metric)
+@@ -387,13 +477,17 @@ def parse_quota_error_info(
+                 "try again tomorrow",
+             )
+         )
+-        or has_long_duration_unit
+-        or (
+-            "usage limit" in haystack
+-            and retry_after_seconds is not None
+-            and retry_after_seconds >= 300.0
++    )
++    is_daily = has_explicit_daily_marker or (
++        not is_minute_marker
++        and "usage limit" in haystack
++        and (
++            has_long_duration_unit
++            or (
++                body_retry_after_seconds is not None
++                and body_retry_after_seconds >= 300.0
++            )
+         )
+-        or (retry_after_seconds is not None and retry_after_seconds >= 3600.0)
+     )
+     is_minute = is_minute_marker and not is_daily
+ 
+@@ -561,7 +655,7 @@ def classify_error(
+             return AccountRestrictedError(f"账号服务受限 (HTTP 403): {clean_msg}")
+         return AuthError(f"权限被拒绝 (HTTP 403): {clean_msg}")
+     if is_html_payload(body, content_type):
+-        return TransportError(f"上游返回 HTML 错误页 (HTTP {status})")
++        return TransportError(f"上游返回 HTML 错误页 (HTTP {status})", status=status)
+     effective_status = GRPC_CODE_TO_HTTP.get(grpc_code, status) if grpc_code else status
+     return RequestError(effective_status, clean_msg)
+ 
 diff --git a/src/aistudio_api/infrastructure/gateway/client.py b/src/aistudio_api/infrastructure/gateway/client.py
 index bd5e46b..8772826 100644
 --- a/src/aistudio_api/infrastructure/gateway/client.py
@@ -1704,12 +2700,12 @@ index bd5e46b..8772826 100644
      max_tokens: int | None = None
      function_name_map: dict[str, str] | None = None
 +    strict_finish: bool = False
-
+ 
  class AIStudioClient:
      def __init__(self):
 @@ -252,15 +258,28 @@ class AIStudioClient:
          merged_output: ModelOutput | None = None
-
+ 
          for continuation_round in range(MAX_CONTINUATION_ROUNDS + 1):
 -            status, raw = await self._session.send_request(
 -                body=current_body,
@@ -1828,22 +2824,40 @@ index bd5e46b..8772826 100644
          if not raw_text.strip():
              raise TransportError("empty 200 body (connection truncated)")
          if is_login_redirect_payload(raw_text):
+diff --git a/src/aistudio_api/infrastructure/gateway/model_discovery.py b/src/aistudio_api/infrastructure/gateway/model_discovery.py
+index c7407fa..a735c36 100644
+--- a/src/aistudio_api/infrastructure/gateway/model_discovery.py
++++ b/src/aistudio_api/infrastructure/gateway/model_discovery.py
+@@ -95,13 +95,6 @@ _FALLBACK_MODELS = [
+         "displayName": "Gemini 4 Hydrogen",
+         "description": "Gemini 4 Hydrogen flagship model",
+     },
+-    {
+-        "id": "gemini-4-argon",
+-        "displayName": "Gemini 4 Argon",
+-        "description": "Gemini 4 Argon Pro flagship model",
+-        "paid": True,
+-        "accessModes": [3],
+-    },
+     {
+         "id": "gemini-4-neon",
+         "displayName": "Gemini 4 Neon",
 diff --git a/src/aistudio_api/infrastructure/gateway/schema_encoder.py b/src/aistudio_api/infrastructure/gateway/schema_encoder.py
 index cacdecd..f52d1de 100644
 --- a/src/aistudio_api/infrastructure/gateway/schema_encoder.py
 +++ b/src/aistudio_api/infrastructure/gateway/schema_encoder.py
 @@ -3,6 +3,7 @@
  from __future__ import annotations
-
+ 
  import hashlib
 +import re
-
+ 
  from .wire_spec import JspbArray, SchemaIndex
-
+ 
 @@ -314,6 +315,57 @@ def encode_schema_to_wire(
      return wire.compact(max_index=SchemaIndex.PROPERTY_ORDERING)
-
-
+ 
+ 
 +class ToolSchemaError(ValueError):
 +    """A tool schema cannot be represented safely on the Gemini wire."""
 +
@@ -1915,7 +2929,7 @@ index d91875b..6f63f26 100644
 @@ -331,6 +331,15 @@ class GatewaySession:
              merge_header_case_insensitive(merged, str(name), str(value))
          return merged
-
+ 
 +    def _check_family_context(self, ctx: SessionContext) -> None:
 +        from aistudio_api.api.state import runtime_state
 +        from aistudio_api.family.sessions import current
@@ -1951,7 +2965,7 @@ index 2e710af..d716105 100644
 @@ -6,6 +6,7 @@ import json
  import re
  from collections.abc import Generator
-
+ 
 +from aistudio_api.domain.errors import TransportError
  from aistudio_api.infrastructure.gateway.wire_parser import (
      WIRE_RESPONSE_ID_INDEX,
@@ -1959,7 +2973,7 @@ index 2e710af..d716105 100644
 @@ -157,7 +158,8 @@ class IncrementalJSONStreamParser:
      因此本状态机在深度到达 3 时标记分块起始，退回深度 2 时切出完整 chunk 并反序列化。
      """
-
+ 
 -    def __init__(self) -> None:
 +    def __init__(self, *, strict: bool = False) -> None:
 +        self.strict = strict
@@ -1984,14 +2998,14 @@ index 1e37059..fcc5da4 100644
 +++ b/src/aistudio_api/infrastructure/gateway/streaming.py
 @@ -3,6 +3,9 @@
  from __future__ import annotations
-
+ 
  import codecs
 +import logging
 +import secrets
 +import time
  from collections.abc import AsyncGenerator
  from contextlib import aclosing
-
+ 
 @@ -15,6 +18,8 @@ from aistudio_api.domain.errors import (
      is_login_redirect_payload,
  )
@@ -2003,15 +3017,15 @@ index 1e37059..fcc5da4 100644
  from aistudio_api.infrastructure.gateway.continuation import (
 @@ -41,6 +46,11 @@ from aistudio_api.infrastructure.gateway.wire_spec import WIRE_FINISH_REASON_CON
  from aistudio_api.infrastructure.utils.logger import get_logger
-
+ 
  logger = get_logger("streaming")
 +round_log = logging.getLogger("family.stream_round")
 +round_log.setLevel(logging.INFO)
 +round_log.propagate = False
 +if not round_log.handlers:
 +    round_log.addHandler(logging.StreamHandler())
-
-
+ 
+ 
  class StreamingGateway:
 @@ -64,9 +74,19 @@ class StreamingGateway:
          cumulative_usage: dict[str, object] | None = None
@@ -2021,7 +3035,7 @@ index 1e37059..fcc5da4 100644
 +        started = time.monotonic()
 +        first_body = last_body = None
 +        max_gap = 0.0
-
+ 
 +        usage_record = current_usage.get()
 +        guard = current_guard.get()
          for continuation_round in range(MAX_CONTINUATION_ROUNDS + 1):
@@ -2042,7 +3056,7 @@ index 1e37059..fcc5da4 100644
 +            text_chars = thinking_chars = tool_calls = media = 0
              accumulated_text_parts: list[str] = []
              accumulated_text_len = 0
-
+ 
 @@ -85,6 +107,8 @@ class StreamingGateway:
                  parsed_chunk: list[object],
                  _acc_parts: list[str] = accumulated_text_parts,
@@ -2094,7 +3108,7 @@ index 1e37059..fcc5da4 100644
 +                if usage_record:
 +                    usage_record.observe(latest_raw_finish_reason, text_chars, thinking_chars, tool_calls, media)
                  return events
-
+ 
              async with aclosing(
 @@ -212,6 +259,22 @@ class StreamingGateway:
              ) as events:
@@ -2148,7 +3162,7 @@ index 1e37059..fcc5da4 100644
                      for event in emit_parsed_chunk(parsed_chunk):
                          emitted_any_chunk = True
                          yield event
-
+ 
 +            if request.strict_finish and status_code == 200 and (
 +                parser.depth != 0 or parser.chunk_start is not None or parser.in_string
 +            ):
@@ -2179,7 +3193,7 @@ index 1e37059..fcc5da4 100644
 @@ -272,6 +356,28 @@ class StreamingGateway:
                  if is_html_payload(head_sample):
                      raise TransportError("upstream returned HTML error page on HTTP 200")
-
+ 
 +            # Only numeric counters and a random per-stream ID, never raw payloads.
 +            counts = latest_usage or {}
 +            round_log.info(
@@ -2203,7 +3217,7 @@ index 1e37059..fcc5da4 100644
 +                media,
 +            )
              cumulative_usage = merge_continuation_usage(cumulative_usage, latest_usage)
-
+ 
              if should_continue_output(
 @@ -283,6 +389,9 @@ class StreamingGateway:
                  total_output_limit=total_output_limit,
@@ -2222,7 +3236,7 @@ index 1e37059..fcc5da4 100644
 +                if guard:
 +                    guard.reset_round_deadline()
                  continue
-
+ 
              json_truncated = (
 @@ -301,14 +412,25 @@ class StreamingGateway:
              )
@@ -2247,7 +3261,7 @@ index 1e37059..fcc5da4 100644
 +                usage_record.outcome = "terminal" if terminal else "unrecognized_finish"
 +                usage_record.finish("reported" if terminal else "unknown")
              break
-
+ 
 -        yield ("finish_reason", final_finish_reason or 1)
 +        yield ("finish_reason", final_finish_reason)
          yield ("usage", cumulative_usage)
@@ -2263,10 +3277,10 @@ index 5a36c58..197bf3d 100644
 -from collections.abc import AsyncGenerator
 +from collections.abc import AsyncGenerator, Mapping
 +from contextvars import ContextVar
-
+ 
  import httpcore
  import httpx
-
+ 
  from aistudio_api.config import settings
  from aistudio_api.domain.errors import TransportError
 +from aistudio_api.family.usage import dispatch as record_dispatch
@@ -2274,9 +3288,9 @@ index 5a36c58..197bf3d 100644
      apply_set_cookies,
      calculate_sapisid_hash,
 @@ -39,6 +41,24 @@ from aistudio_api.infrastructure.waa.daemon import (
-
+ 
  logger = get_logger("transport")
-
+ 
 +current_response_headers: ContextVar[dict[str, str] | None] = ContextVar(
 +    "current_response_headers", default=None
 +)
@@ -2441,7 +3455,7 @@ index 5a36c58..197bf3d 100644
 +                    await resp.aclose()
 +            finally:
 +                await self._release_inflight(client)
-
+ 
      async def send_streaming_request(
          self,
 @@ -626,6 +710,8 @@ class HTTPStreamTransport:
@@ -2498,7 +3512,7 @@ index 5a36c58..197bf3d 100644
                  resp,
 @@ -681,8 +791,12 @@ class HTTPStreamTransport:
              yield ("status", resp.status_code)
-
+ 
              if resp.status_code != 200:
 -                err_body = await resp.aread()
 -                yield ("chunk", err_body)
@@ -2509,7 +3523,7 @@ index 5a36c58..197bf3d 100644
 +                    if chunk:
 +                        yield ("chunk", chunk)
                  return
-
+ 
              async for chunk in resp.aiter_bytes():
 diff --git a/tests/unit/test_api_responses.py b/tests/unit/test_api_responses.py
 index 3cca2bf..b540771 100644
@@ -2524,13 +3538,32 @@ index 3cca2bf..b540771 100644
          "thoughtsTokenCount": 290,
          "totalTokenCount": 325,
          "cachedContentTokenCount": None,
+diff --git a/tests/unit/test_issue_15_16_and_protocol_fixes.py b/tests/unit/test_issue_15_16_and_protocol_fixes.py
+index ef16e1a..09bfd3c 100644
+--- a/tests/unit/test_issue_15_16_and_protocol_fixes.py
++++ b/tests/unit/test_issue_15_16_and_protocol_fixes.py
+@@ -316,12 +316,12 @@ async def test_short_rate_limit_not_misreported_as_daily_quota(monkeypatch):
+ 
+ 
+ def test_transport_timeout_and_h2_available_for_slow_models():
+-    """Slow models and long tool calls use 15-minute (900s) read timeout and h2 HTTP/2 support."""
++    """Slow models and long tool calls use 30-minute (1800s) read timeout and h2 HTTP/2 support."""
+     import h2
+ 
+     assert h2.__version__
+     transport = HTTPStreamTransport()
+-    assert transport.timeout == 900.0
++    assert transport.timeout == 1800.0
+ 
+ 
+ @pytest.mark.asyncio
 diff --git a/tests/unit/test_phase_upgrades.py b/tests/unit/test_phase_upgrades.py
 index 27f7cd9..88d99cc 100644
 --- a/tests/unit/test_phase_upgrades.py
 +++ b/tests/unit/test_phase_upgrades.py
 @@ -200,7 +200,12 @@ def test_full_count_tokens_encoding_and_system_role_deduction() -> None:
-
-
+ 
+ 
  @pytest.mark.asyncio
 -async def test_streaming_gemini4_output_continuation_merges_rounds() -> None:
 +async def test_streaming_gemini4_output_continuation_merges_rounds(monkeypatch) -> None:
@@ -2540,7 +3573,7 @@ index 27f7cd9..88d99cc 100644
 +        lambda fmt, *args: metrics.append(fmt % args),
 +    )
      sent_bodies: list[str] = []
-
+ 
      class FakeSession:
 @@ -250,6 +255,11 @@ async def test_streaming_gemini4_output_continuation_merges_rounds() -> None:
      assert second_wire[3][3] == 65536
@@ -2551,420 +3584,25 @@ index 27f7cd9..88d99cc 100644
 +    assert "round=1 input=100 output=10 finish=22" in metrics[0]
 +    assert "round=2 input=100 output=5 finish=1" in metrics[1]
 +    assert all(s not in "".join(metrics) for s in ("!proof", "cont_tok_1", "Part 1", "Part 2"))
-
-
+ 
+ 
  def test_cached_content_store_and_webchannel_frames() -> None:
-diff --git a/web/src/components/layout/Sidebar.vue b/web/src/components/layout/Sidebar.vue
-index 98cdf85..c392242 100644
---- a/web/src/components/layout/Sidebar.vue
-+++ b/web/src/components/layout/Sidebar.vue
-@@ -1,5 +1,5 @@
- <script setup lang="ts">
--import { LayoutDashboard, Users, ScrollText, Sliders, Key, LogOut } from 'lucide-vue-next'
-+import { LayoutDashboard, Users, ScrollText, Sliders, Key, LogOut, Network } from 'lucide-vue-next'
- import { useAuthStore } from '@/stores/auth.ts'
- import { useRouter, useRoute } from 'vue-router'
- import { useSystemHealth } from '@/composables/useSystemHealth.ts'
-@@ -29,6 +29,11 @@ const navItems = [
-     path: '/accounts',
-     icon: Users,
-   },
-+  {
-+    name: '家庭组管理',
-+    path: '/family',
-+    icon: Network,
-+  },
-   {
-     name: '调用记录',
-     path: '/logs',
-diff --git a/web/src/router/index.ts b/web/src/router/index.ts
-index 0f5893b..8522cef 100644
---- a/web/src/router/index.ts
-+++ b/web/src/router/index.ts
-@@ -3,10 +3,12 @@ import { useAuthStore } from '@/stores/auth.ts'
- const LoginView = () => import('@/views/LoginView.vue')
- const DashboardView = () => import('@/views/DashboardView.vue')
- const AccountsView = () => import('@/views/AccountsView.vue')
-+const FamilyView = () => import('@/views/FamilyView.vue')
- const CallLogsView = () => import('@/views/CallLogsView.vue')
- const SettingsView = () => import('@/views/SettingsView.vue')
-
- const routes: RouteRecordRaw[] = [
-+  { path: '/family', name: 'family', component: FamilyView, meta: { title: '家庭组管理' } },
-   {
-     path: '/login',
-     name: 'login',
-diff --git a/src/aistudio_api/infrastructure/gateway/model_discovery.py b/src/aistudio_api/infrastructure/gateway/model_discovery.py
---- a/src/aistudio_api/infrastructure/gateway/model_discovery.py
-+++ b/src/aistudio_api/infrastructure/gateway/model_discovery.py
-@@ -96,13 +96,6 @@
-         "description": "Gemini 4 Hydrogen flagship model",
-     },
-     {
--        "id": "gemini-4-argon",
--        "displayName": "Gemini 4 Argon",
--        "description": "Gemini 4 Argon Pro flagship model",
--        "paid": True,
--        "accessModes": [3],
--    },
--    {
-         "id": "gemini-4-neon",
-         "displayName": "Gemini 4 Neon",
-         "description": "Gemini 4 Neon Pro flagship model",
-diff --git a/src/aistudio_api/application/error_classifier.py b/src/aistudio_api/application/error_classifier.py
-index 84e25e8..e382936 100644
---- a/src/aistudio_api/application/error_classifier.py
-+++ b/src/aistudio_api/application/error_classifier.py
-@@ -11,14 +11,18 @@ from aistudio_api.api.state import runtime_state
- from aistudio_api.domain.errors import (
-     AistudioError,
-     AuthError,
-+    QuotaErrorInfo,
-     RegionNotSupportedError,
-     RequestError,
-     SessionExpiredError,
-     StaleSessionError,
-     TransportError,
-     UsageLimitExceeded,
-+    has_minute_quota_marker,
-     parse_upstream_grpc_error,
- )
-+from aistudio_api.family.friendly_errors import humanize_error
-+from aistudio_api.family.sessions import current
-
- SHORT_RATE_LIMIT_COOLDOWN_SECONDS = 600
-
-@@ -100,14 +104,35 @@ def is_daily_quota_message(message: str) -> bool:
-     lowered = (message or "").casefold()
-     if any(
-         marker in lowered
--        for marker in ("daily", "per day", "per_day", "perday", "try again tomorrow")
-+        for marker in (
-+            "daily",
-+            "per day",
-+            "per_day",
-+            "perday",
-+            "/day",
-+            "try again tomorrow",
-+        )
-     ):
-         return True
-+    if has_minute_quota_marker(lowered):
-+        return False
-     return "usage limit" in lowered and (
-         "resets in" in lowered or "hour" in lowered or "day" in lowered
-     )
-
-
-+def resolve_is_daily_quota(
-+    quota_info: QuotaErrorInfo | None, upstream_detail: str
-+) -> bool:
-+    """统一基于结构化周期与兼容文字规则解析最终日限判定，避免旧文字规则覆盖明确分钟周期。"""
-+    if quota_info is not None:
-+        if quota_info.is_daily or quota_info.unit == "day":
-+            return True
-+        if quota_info.unit == "minute":
-+            return False
-+    return is_daily_quota_message(upstream_detail)
-+
-+
- def active_account_cooldown_remaining(account_id: str | None, model: str) -> float:
-     """查询账号在目标模型上的剩余冷却秒数，用于区分瞬时 RPM 限流与日配额耗尽。"""
-     if not account_id:
-@@ -124,7 +149,7 @@ def active_account_cooldown_remaining(account_id: str | None, model: str) -> flo
-         return 0.0
-
-
--def classify_gemini_error_payload(exc: Exception) -> tuple[int, str, str]:
-+def _classify_gemini_error_payload_raw(exc: Exception) -> tuple[int, str, str]:
-     """Extract standard Gemini HTTP status code, message, and status string from an exception."""
-     if isinstance(exc, SessionExpiredError):
-         return (
-@@ -154,6 +179,8 @@ def classify_gemini_error_payload(exc: Exception) -> tuple[int, str, str]:
-             _HTTP_STATUS_MAP.get(status, "INTERNAL" if status >= 500 else "UNKNOWN"),
-         )
-     if isinstance(exc, RequestError):
-+        if exc.status == 204:
-+            return 502, "上游未返回有效内容，本次请求已结束，请稍后重试。", "UNAVAILABLE"
-         status = exc.status if exc.status > 0 else 500
-         clean_msg = clean_upstream_error_message(str(exc))
-         return (
-@@ -162,7 +189,20 @@ def classify_gemini_error_payload(exc: Exception) -> tuple[int, str, str]:
-             _HTTP_STATUS_MAP.get(status, "INTERNAL" if status >= 500 else "UNKNOWN"),
-         )
-     if isinstance(exc, TransportError):
--        return 502, str(exc), "UNAVAILABLE"
-+        status = (
-+            exc.status
-+            if type(exc.status) is int and 400 <= exc.status < 600
-+            else 502
-+        )
-+        return status, str(exc), _HTTP_STATUS_MAP.get(status, "UNAVAILABLE")
-     if isinstance(exc, AistudioError):
-         return 500, str(exc), "INTERNAL"
-     return 500, str(exc), "INTERNAL"
-+
-+
-+def classify_gemini_error_payload(exc: Exception) -> tuple[int, str, str]:
-+    """Extract Gemini error payload; humanize English upstream text for family requests."""
-+    status, message, status_str = _classify_gemini_error_payload_raw(exc)
-+    if current.get() is not None:
-+        return status, humanize_error(status, message), status_str
-+    return status, message, status_str
-diff --git a/tests/unit/test_issue_15_16_and_protocol_fixes.py b/tests/unit/test_issue_15_16_and_protocol_fixes.py
---- a/tests/unit/test_issue_15_16_and_protocol_fixes.py
-+++ b/tests/unit/test_issue_15_16_and_protocol_fixes.py
-@@ -318,8 +318,8 @@
- def test_transport_timeout_and_h2_available_for_slow_models():
--    """Slow models and long tool calls use 15-minute (900s) read timeout and h2 HTTP/2 support."""
-+    """Slow models and long tool calls use 30-minute (1800s) read timeout and h2 HTTP/2 support."""
-     import h2
-
-     assert h2.__version__
-     transport = HTTPStreamTransport()
--    assert transport.timeout == 900.0
-+    assert transport.timeout == 1800.0
-
-diff --git a/src/aistudio_api/domain/errors.py b/src/aistudio_api/domain/errors.py
-index 80ad7bb..d763e0f 100644
---- a/src/aistudio_api/domain/errors.py
-+++ b/src/aistudio_api/domain/errors.py
-@@ -2,11 +2,13 @@
-
- from __future__ import annotations
-
--import contextlib
- import json
-+import math
- import re
- import time
- from dataclasses import dataclass
-+from datetime import UTC, datetime, timedelta, timezone
-+from email.utils import parsedate_to_datetime
-
-
- class AistudioError(Exception):
-@@ -73,6 +75,10 @@ class RequestError(AistudioError):
- class TransportError(RuntimeError):
-     """Upstream HTTP or WAA proof transport failure before completion."""
-
-+    def __init__(self, message: str = "", *, status: int | None = None) -> None:
-+        self.status = status
-+        super().__init__(message)
-+
-
- GRPC_CODE_TO_HTTP: dict[int, int] = {
-     1: 499,  # CANCELLED
-@@ -288,6 +294,81 @@ def _extract_grpc_details(raw_response: str) -> tuple[float | None, dict[str, st
-     return retry_secs, metadata
-
-
-+_RETRY_AFTER_DIGITS_RE = re.compile(r"^[0-9]+$")
-+MAX_RETRY_AFTER_HEADER_SECONDS: float = 48 * 3600.0
-+MAX_COOLDOWN_SECONDS: float = 7 * 86_400.0
-+_BEIJING_TZ = timezone(timedelta(hours=8))
-+_MINUTE_QUOTA_MARKERS = (
-+    "per minute",
-+    "per_minute",
-+    "perminute",
-+    "per_min",
-+    "/min",
-+    "requests per minute",
-+    "tokens per minute",
-+)
-+
-+
-+def has_minute_quota_marker(text: str) -> bool:
-+    """Return True if text explicitly names a per-minute quota period."""
-+    lowered = (text or "").casefold()
-+    return any(marker in lowered for marker in _MINUTE_QUOTA_MARKERS)
-+
-+
-+def _is_valid_body_retry_after(seconds: object, now: float) -> bool:
-+    if not isinstance(seconds, (int, float)) or isinstance(seconds, bool):
-+        return False
-+    val = float(seconds)
-+    return (
-+        math.isfinite(val)
-+        and 0.0 < val <= MAX_COOLDOWN_SECONDS
-+        and is_representable_timestamp(now + val)
-+    )
-+
-+
-+def is_representable_timestamp(ts: float) -> bool:
-+    """Return True if a finite timestamp converts cleanly to UTC and Beijing datetimes."""
-+    if not isinstance(ts, (int, float)) or isinstance(ts, bool):
-+        return False
-+    val = float(ts)
-+    if not math.isfinite(val):
-+        return False
-+    try:
-+        datetime.fromtimestamp(val, tz=UTC)
-+        datetime.fromtimestamp(val, tz=_BEIJING_TZ)
-+    except (OverflowError, OSError, ValueError):
-+        return False
-+    return True
-+
-+
-+def _parse_retry_after_header(value: str | None) -> float | None:
-+    if not isinstance(value, str):
-+        return None
-+    raw = value.strip()
-+    if not raw or len(raw) > 128:
-+        return None
-+    now = time.time()
-+    if _RETRY_AFTER_DIGITS_RE.fullmatch(raw):
-+        secs_int = int(raw)
-+        if secs_int <= 0 or secs_int > MAX_RETRY_AFTER_HEADER_SECONDS:
-+            return None
-+        secs = float(secs_int)
-+        return secs if is_representable_timestamp(now + secs) else None
-+    try:
-+        dt = parsedate_to_datetime(raw)
-+        if dt is None:
-+            return None
-+        if dt.tzinfo is None:
-+            dt = dt.replace(tzinfo=UTC)
-+        target_ts = dt.timestamp()
-+    except (TypeError, ValueError, IndexError, OverflowError, OSError):
-+        return None
-+    delta = target_ts - now
-+    if not math.isfinite(delta) or delta <= 0 or delta > MAX_RETRY_AFTER_HEADER_SECONDS:
-+        return None
-+    return delta if is_representable_timestamp(now + delta) else None
-+
-+
- def parse_quota_error_info(
-     raw_msg: str,
-     raw_body: str = "",
-@@ -323,22 +404,42 @@ def parse_quota_error_info(
-         if m_desc:
-             description = m_desc.group(1).strip()
-
--    retry_after_seconds: float | None = retry_from_details
-+    now = time.time()
-+    body_retry_after_seconds: float | None = (
-+        float(retry_from_details)
-+        if _is_valid_body_retry_after(retry_from_details, now)
-+        else None
-+    )
-+    fallback_reset_ts_seconds: float | None = (
-+        float(retry_from_details)
-+        if body_retry_after_seconds is None
-+        and "reset_timestamp" in meta
-+        and isinstance(retry_from_details, (int, float))
-+        and not isinstance(retry_from_details, bool)
-+        and math.isfinite(retry_from_details)
-+        and retry_from_details > 0
-+        and is_representable_timestamp(now + float(retry_from_details))
-+        else None
-+    )
-     has_long_duration_unit = False
--    if retry_after_seconds is None:
-+    if body_retry_after_seconds is None:
-         m_retry = _RETRY_IN_RE.search(text)
-         if m_retry:
--            retry_after_seconds = _parse_duration_seconds(
-+            parsed_retry = _parse_duration_seconds(
-                 float(m_retry.group(1)), m_retry.group(2)
-             )
--    if retry_after_seconds is None:
--        nat_secs, has_long_duration_unit = _parse_natural_duration_seconds(text)
--        if nat_secs is not None:
--            retry_after_seconds = nat_secs
-+            if _is_valid_body_retry_after(parsed_retry, now):
-+                body_retry_after_seconds = parsed_retry
-+    if body_retry_after_seconds is None:
-+        nat_secs, nat_long = _parse_natural_duration_seconds(text)
-+        if _is_valid_body_retry_after(nat_secs, now):
-+            body_retry_after_seconds = float(nat_secs)
-+            has_long_duration_unit = nat_long
-+    retry_after_seconds: float | None = body_retry_after_seconds
-     if retry_after_seconds is None and retry_after_header:
--        raw_hdr = retry_after_header.strip()
--        with contextlib.suppress(ValueError):
--            retry_after_seconds = float(raw_hdr)
-+        retry_after_seconds = _parse_retry_after_header(retry_after_header)
-+    if retry_after_seconds is None and fallback_reset_ts_seconds is not None:
-+        retry_after_seconds = fallback_reset_ts_seconds
-
-     quota_unit_meta = meta.get("quota_unit", "")
-     quota_period_meta = meta.get("quota_period", "")
-@@ -355,22 +456,11 @@ def parse_quota_error_info(
-
-     is_minute_marker = (
-         "perminute" in quota_period_meta.casefold()
--        or any(
--            marker in haystack
--            for marker in (
--                "per minute",
--                "per_minute",
--                "perminute",
--                "per_min",
--                "/min",
--                "requests per minute",
--                "tokens per minute",
--            )
--        )
-+        or has_minute_quota_marker(haystack)
-     )
--    is_daily = (
-+    has_explicit_daily_marker = (
-         "perday" in quota_period_meta.casefold()
--        or "reset_timestamp" in meta
-+        or ("reset_timestamp" in meta and not is_minute_marker)
-         or (
-             meta.get("gemini_error_details") == "1"
-             and bool(metric)
-@@ -387,13 +477,17 @@ def parse_quota_error_info(
-                 "try again tomorrow",
-             )
-         )
--        or has_long_duration_unit
--        or (
--            "usage limit" in haystack
--            and retry_after_seconds is not None
--            and retry_after_seconds >= 300.0
-+    )
-+    is_daily = has_explicit_daily_marker or (
-+        not is_minute_marker
-+        and "usage limit" in haystack
-+        and (
-+            has_long_duration_unit
-+            or (
-+                body_retry_after_seconds is not None
-+                and body_retry_after_seconds >= 300.0
-+            )
-         )
--        or (retry_after_seconds is not None and retry_after_seconds >= 3600.0)
-     )
-     is_minute = is_minute_marker and not is_daily
-
-@@ -561,7 +655,7 @@ def classify_error(
-             return AccountRestrictedError(f"账号服务受限 (HTTP 403): {clean_msg}")
-         return AuthError(f"权限被拒绝 (HTTP 403): {clean_msg}")
-     if is_html_payload(body, content_type):
--        return TransportError(f"上游返回 HTML 错误页 (HTTP {status})")
-+        return TransportError(f"上游返回 HTML 错误页 (HTTP {status})", status=status)
-     effective_status = GRPC_CODE_TO_HTTP.get(grpc_code, status) if grpc_code else status
-     return RequestError(effective_status, clean_msg)
-
 diff --git a/waa-signer/cmd/waa-signer/handlers.go b/waa-signer/cmd/waa-signer/handlers.go
 index 10cc786..94530a4 100644
 --- a/waa-signer/cmd/waa-signer/handlers.go
 +++ b/waa-signer/cmd/waa-signer/handlers.go
 @@ -18,6 +18,7 @@ import (
  	"time"
-
+ 
  	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 +	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
  )
-
+ 
  type MintRequest struct {
 @@ -242,6 +243,8 @@ func flattenResponseHeaders(h http.Header) (map[string]string, []string) {
  	return flat, setCookies
  }
-
+ 
 +const maxUnaryErrorPartialBytes = 64 * 1024
 +
  type ipcRequest struct {
@@ -2973,7 +3611,7 @@ index 10cc786..94530a4 100644
 @@ -435,7 +438,8 @@ func handleSendRPC(
  		Model:      req.Model,
  	}
-
+ 
 -	resp, err := worker.SendProtected(reqCtx, sendReq)
 +	sendCtx := camoufoxnative.WithProtectedSent(reqCtx, lease.Release)
 +	resp, err := worker.SendProtected(sendCtx, sendReq)
@@ -2981,7 +3619,7 @@ index 10cc786..94530a4 100644
  	if err != nil {
  		fail(err.Error())
 @@ -445,13 +449,31 @@ func handleSendRPC(
-
+ 
  	flatHeaders, setCookies := flattenResponseHeaders(resp.Header)
  	if !req.Stream {
 +		failUnaryWithResp := func(msg string, partial []byte) {
@@ -3024,10 +3662,10 @@ index 10cc786..94530a4 100644
  			return
  		}
 diff --git a/waa-signer/cmd/waa-signer/main_test.go b/waa-signer/cmd/waa-signer/main_test.go
-index cb4aea4..fadabff 100644
+index cb4aea4..25dd447 100644
 --- a/waa-signer/cmd/waa-signer/main_test.go
 +++ b/waa-signer/cmd/waa-signer/main_test.go
-@@ -752,3 +752,386 @@
+@@ -752,3 +752,386 @@ func TestWorkerPoolEvictsExpiredIdleEntries(t *testing.T) {
  		t.Fatalf("expected 1 active worker after eviction, got calls=%d active=%d", factory.calls(), pool.ActiveCount())
  	}
  }
@@ -3419,9 +4057,9 @@ index 89c56ea..0033674 100644
 --- a/waa-signer/cmd/waa-signer/pool.go
 +++ b/waa-signer/cmd/waa-signer/pool.go
 @@ -36,8 +36,54 @@ type poolWorker interface {
-
+ 
  type workerFactory func(context.Context, string, camoufoxnative.Options, aistudio.StorageState) (poolWorker, error)
-
+ 
 +type cancellableMutex struct {
 +	once sync.Once
 +	ch   chan struct{}
@@ -3474,7 +4112,7 @@ index 89c56ea..0033674 100644
  	workerMu         sync.RWMutex
  	worker           poolWorker
  	inputFingerprint string
-@@ -482,8 +528,6 @@ func (p *WorkerPool) AcquireWorker(ctx context.Context, rawCookies string, authU
+@@ -482,9 +528,7 @@ func (p *WorkerPool) AcquireWorker(ctx context.Context, rawCookies string, authU
  	key := accountKeyFromState(state, authUser)
  	p.evictExpiredEntries(key)
  	entry := p.getEntry(key)
@@ -3484,3 +4122,44 @@ index 89c56ea..0033674 100644
 +	if err := entry.mu.LockContext(ctx); err != nil {
  		return nil, err
  	}
+ 
+diff --git a/web/src/components/layout/Sidebar.vue b/web/src/components/layout/Sidebar.vue
+index 98cdf85..c392242 100644
+--- a/web/src/components/layout/Sidebar.vue
++++ b/web/src/components/layout/Sidebar.vue
+@@ -1,5 +1,5 @@
+ <script setup lang="ts">
+-import { LayoutDashboard, Users, ScrollText, Sliders, Key, LogOut } from 'lucide-vue-next'
++import { LayoutDashboard, Users, ScrollText, Sliders, Key, LogOut, Network } from 'lucide-vue-next'
+ import { useAuthStore } from '@/stores/auth.ts'
+ import { useRouter, useRoute } from 'vue-router'
+ import { useSystemHealth } from '@/composables/useSystemHealth.ts'
+@@ -29,6 +29,11 @@ const navItems = [
+     path: '/accounts',
+     icon: Users,
+   },
++  {
++    name: '家庭组管理',
++    path: '/family',
++    icon: Network,
++  },
+   {
+     name: '调用记录',
+     path: '/logs',
+diff --git a/web/src/router/index.ts b/web/src/router/index.ts
+index 0f5893b..8522cef 100644
+--- a/web/src/router/index.ts
++++ b/web/src/router/index.ts
+@@ -3,10 +3,12 @@ import { useAuthStore } from '@/stores/auth.ts'
+ const LoginView = () => import('@/views/LoginView.vue')
+ const DashboardView = () => import('@/views/DashboardView.vue')
+ const AccountsView = () => import('@/views/AccountsView.vue')
++const FamilyView = () => import('@/views/FamilyView.vue')
+ const CallLogsView = () => import('@/views/CallLogsView.vue')
+ const SettingsView = () => import('@/views/SettingsView.vue')
+ 
+ const routes: RouteRecordRaw[] = [
++  { path: '/family', name: 'family', component: FamilyView, meta: { title: '家庭组管理' } },
+   {
+     path: '/login',
+     name: 'login',

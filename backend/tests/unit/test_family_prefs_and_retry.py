@@ -30,7 +30,9 @@ from aistudio_api.family.database import open_database
 from aistudio_api.family.prefs import (
     MAX_INJECT_TEXT_CHARS,
     EffectivePrefs,
+    FirstTokenRedrawState,
     SilentRetryState,
+    first_timeout_max_redraws,
     get_effective_prefs,
     get_group_prefs,
     get_member_prefs,
@@ -2306,3 +2308,51 @@ def test_resolve_is_daily_quota_respects_minute_marker():
         )
         is True
     )
+
+
+def test_first_token_redraw_state_lifecycle_and_gates(monkeypatch):
+    monkeypatch.delenv("FAMILY_FIRST_TIMEOUT_MAX_REDRAWS", raising=False)
+    assert first_timeout_max_redraws() == 2
+
+    state = FirstTokenRedrawState()
+    assert state.max_redraws == 2
+    assert state.used == 0
+
+    # plan() is pure and does not consume budget
+    assert state.plan(remaining_budget_s=60.0) == 2.0
+    assert state.used == 0
+
+    # Applies to all members by default when group_retry_enabled=True
+    assert state.decide(remaining_budget_s=60.0) == 2.0
+    assert state.used == 1
+    assert state.decide(remaining_budget_s=60.0) == 3.0
+    assert state.used == 2
+
+    # Exhausted after 2 redraws (3 total attempts)
+    assert state.plan(remaining_budget_s=60.0) is None
+    assert state.decide(remaining_budget_s=60.0) is None
+    with pytest.raises(ValueError, match="exhausted"):
+        state.commit()
+
+    # Blocked by admin group switch, seen=True, client_emitted=True
+    fresh = FirstTokenRedrawState()
+    assert fresh.decide(group_retry_enabled=False, remaining_budget_s=60.0) is None
+    assert fresh.decide(seen=True, remaining_budget_s=60.0) is None
+    assert fresh.decide(client_emitted=True, remaining_budget_s=60.0) is None
+    assert fresh.used == 0
+
+    # Blocked when remaining_budget_s <= delay + 15.0
+    assert fresh.decide(remaining_budget_s=17.0) is None
+    assert fresh.decide(remaining_budget_s=17.1) == 2.0
+    assert fresh.decide(remaining_budget_s=18.0) is None
+    assert fresh.decide(remaining_budget_s=18.1) == 3.0
+
+    # Env override 0 disables redraws
+    monkeypatch.setenv("FAMILY_FIRST_TIMEOUT_MAX_REDRAWS", "0")
+    disabled = FirstTokenRedrawState()
+    assert disabled.max_redraws == 0
+    assert disabled.decide(remaining_budget_s=120.0) is None
+
+    # Invalid env falls back to default 2
+    monkeypatch.setenv("FAMILY_FIRST_TIMEOUT_MAX_REDRAWS", "invalid")
+    assert first_timeout_max_redraws() == 2

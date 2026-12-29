@@ -6,6 +6,7 @@ from aistudio_api.api.sse import format_sse_error
 from aistudio_api.application.error_classifier import classify_gemini_error_payload
 from aistudio_api.domain.errors import RequestError, SessionExpiredError
 from aistudio_api.family.friendly_errors import humanize_error
+from aistudio_api.family.request_guard import DEFAULT_FIRST_TOKEN_TIMEOUT_DETAIL
 from aistudio_api.family.sessions import current
 
 
@@ -36,6 +37,11 @@ from aistudio_api.family.sessions import current
             502,
             "Local proof minting failed after 2 attempts: waa-signer IPC 请求超时 (proof.mint)",
             "签名握手超时或临时波动",
+        ),
+        (
+            504,
+            DEFAULT_FIRST_TOKEN_TIMEOUT_DETAIL,
+            DEFAULT_FIRST_TOKEN_TIMEOUT_DETAIL,
         ),
     ],
 )
@@ -73,5 +79,11 @@ def test_classifier_only_humanizes_inside_family_context():
         payload = json.loads(sse[6:].strip())
         assert payload["error"]["code"] == 503
         assert "拥挤" in payload["error"]["message"]
+
+        timeout_err = RequestError(504, DEFAULT_FIRST_TOKEN_TIMEOUT_DETAIL)
+        code_to, msg_to, _ = classify_gemini_error_payload(timeout_err)
+        assert code_to == 504
+        assert DEFAULT_FIRST_TOKEN_TIMEOUT_DETAIL in msg_to
+        assert humanize_error(504, DEFAULT_FIRST_TOKEN_TIMEOUT_DETAIL) == DEFAULT_FIRST_TOKEN_TIMEOUT_DETAIL
     finally:
         current.reset(token)

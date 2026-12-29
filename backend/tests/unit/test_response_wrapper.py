@@ -1018,3 +1018,362 @@ async def test_complete_events_thinking_only_max_tokens_hint(mode):
     assert "MAX_TOKENS" in exc.value.detail
     assert "3.8 Flash" in exc.value.detail
     assert "降低思考档位" in exc.value.detail
+
+
+def test_auto_continue_constants_and_env(monkeypatch):
+    assert w.MAX_AUTO_CONTINUES == 2
+    assert w.MIN_PARTIAL_CHARS == 100
+    assert w.AUTO_CONTINUE_MIN_BUDGET_S == 180.0
+    assert w.OVERLAP_BUFFER_CHARS == 200
+    assert "严格紧接最后一句" in w.CONTINUATION_PROMPT
+    assert "直接发送「继续」接写" in w.PARTIAL_DELIVERY_NOTICE
+
+    monkeypatch.delenv("FAMILY_AUTO_CONTINUE_MAX", raising=False)
+    assert w.max_auto_continues() == 2
+    monkeypatch.setenv("FAMILY_AUTO_CONTINUE_MAX", "0")
+    assert w.max_auto_continues() == 0
+    monkeypatch.setenv("FAMILY_AUTO_CONTINUE_MAX", "3")
+    assert w.max_auto_continues() == 3
+    monkeypatch.setenv("FAMILY_AUTO_CONTINUE_MAX", "-1")
+    assert w.max_auto_continues() == 0
+    monkeypatch.setenv("FAMILY_AUTO_CONTINUE_MAX", "not-an-int")
+    assert w.max_auto_continues() == 2
+
+
+def test_is_interrupted_finish():
+    for reason in (None, 0, "0", "", "FINISH_REASON_UNSPECIFIED", "missing_finish", "stream_interrupted"):
+        assert w.is_interrupted_finish(reason) is True
+    for reason in (False, True, 1, 2, "STOP", "MAX_TOKENS", 8, "PROHIBITED_CONTENT", 10, 18, 19, 401, 403, 429, 503):
+        assert w.is_interrupted_finish(reason) is False
+
+
+def test_can_auto_continue_all_five_gates(monkeypatch):
+    monkeypatch.delenv("FAMILY_AUTO_CONTINUE_MAX", raising=False)
+    text = "合成测试正文内容" * 20  # >= 100 chars
+
+    # Positive baseline across supported modes and interrupted reasons
+    for mode in ("native", "buffer", "wrap"):
+        for reason in (None, 0, "0", "", "missing_finish", "stream_interrupted"):
+            assert w.can_auto_continue(
+                finish_reason=reason,
+                partial_text=text,
+                mode=mode,
+                continues_used=0,
+                remaining_budget_s=240.0,
+            ) is True
+
+    # Remaining budget None is allowed
+    assert w.can_auto_continue(
+        finish_reason=None, partial_text=text, remaining_budget_s=None
+    ) is True
+
+    # Boundary: exactly MIN_PARTIAL_CHARS and AUTO_CONTINUE_MIN_BUDGET_S
+    assert w.can_auto_continue(
+        finish_reason=None,
+        partial_text="a" * w.MIN_PARTIAL_CHARS,
+        remaining_budget_s=w.AUTO_CONTINUE_MIN_BUDGET_S,
+        continues_used=1,
+    ) is True
+
+    # Gate 1: terminal finish codes 1..18 and HTTP errors must NOT continue
+    for code in range(1, 19):
+        assert w.can_auto_continue(finish_reason=code, partial_text=text) is False
+    for label in ("STOP", "MAX_TOKENS", "PROHIBITED_CONTENT", "MALFORMED_FUNCTION_CALL"):
+        assert w.can_auto_continue(finish_reason=label, partial_text=text) is False
+    for status in (401, 403, 429, 503, 500):
+        assert w.can_auto_continue(
+            finish_reason=None, error_status=status, partial_text=text
+        ) is False
+    assert w.can_auto_continue(finish_reason=False, partial_text=text) is False
+
+    # Gate 2: substantial visible text, never thinking_only
+    assert w.can_auto_continue(
+        finish_reason=None, partial_text="a" * (w.MIN_PARTIAL_CHARS - 1)
+    ) is False
+    assert w.can_auto_continue(
+        finish_reason=None, partial_text=("   " + "a" * (w.MIN_PARTIAL_CHARS - 1) + "   ")
+    ) is False
+    assert w.can_auto_continue(
+        finish_reason=None, partial_text=text, thinking_only=True
+    ) is False
+
+    # Gate 3: pure text output phase
+    assert w.can_auto_continue(
+        finish_reason=None, partial_text=text, in_tool_call=True
+    ) is False
+    assert w.can_auto_continue(
+        finish_reason=None, partial_text=text, has_media=True
+    ) is False
+    assert w.can_auto_continue(
+        finish_reason=None, partial_text=text, structured_output=True
+    ) is False
+    assert w.can_auto_continue(
+        finish_reason=None, partial_text=text, mode="other"
+    ) is False
+
+    # Gate 4: continuation limit, env=0, MAX_BYTES
+    assert w.can_auto_continue(
+        finish_reason=None, partial_text=text, continues_used=2
+    ) is False
+    assert w.can_auto_continue(
+        finish_reason=None, partial_text=text, continues_used=1, max_continues=1
+    ) is False
+    monkeypatch.setenv("FAMILY_AUTO_CONTINUE_MAX", "0")
+    assert w.can_auto_continue(
+        finish_reason=None, partial_text=text, continues_used=0
+    ) is False
+    monkeypatch.delenv("FAMILY_AUTO_CONTINUE_MAX", raising=False)
+    assert w.can_auto_continue(
+        finish_reason=None, partial_text="x" * w.MAX_BYTES
+    ) is False
+
+    # Gate 5: remaining budget below minimum
+    assert w.can_auto_continue(
+        finish_reason=None,
+        partial_text=text,
+        remaining_budget_s=w.AUTO_CONTINUE_MIN_BUDGET_S - 0.1,
+    ) is False
+
+
+@pytest.mark.parametrize("model", [MODEL, "gemini-4-carbon", "gemini-3.8-flash"])
+@pytest.mark.parametrize("pos", ["user_tail", "system_suffix", "system_prefix"])
+def test_build_continuation_request_forces_low_no_mutation_no_reinject(model, pos, caplog):
+    from aistudio_api.family.prefs import EffectivePrefs
+
+    caplog.set_level("INFO", logger=w.__name__)
+    secret_pref = "SYNTHETIC_MEMBER_PREF_TOKEN"
+    partial_text = "SYNTHETIC_PARTIAL_MODEL_TEXT_" + ("甲乙丙丁" * 30)
+    prefs = EffectivePrefs(
+        retry_mode="off",
+        inject_enabled=True,
+        inject_position=pos,
+        inject_text=secret_pref,
+        inject_skip_non_stream=True,
+        group_retry_enabled=True,
+        group_inject_enabled=True,
+    )
+    orig = request(
+        familyComplete=True,
+        systemInstruction={"role": "user", "parts": [{"text": "sys-prompt"}]},
+        contents=[{"role": "user", "parts": [{"text": "SYNTHETIC_USER_QUESTION"}]}],
+        generationConfig={
+            "temperature": 0.7,
+            "maxOutputTokens": 16384,
+            "thinkingConfig": {
+                "thinkingLevel": "HIGH",
+                "thinking_level": "HIGH",
+                "level": "HIGH",
+                "thinkingBudget": 8192,
+                "thinking_budget": 8192,
+                "budget": 8192,
+                "mode": 2,
+                "includeThoughts": True,
+            },
+        },
+    )
+    before = orig.model_dump()
+    prepared, mode = w.prepare(orig, model, stream=True, prefs=prefs)
+    assert mode == "wrap"
+    assert w._is_wrap_tool_request(prepared)
+
+    cont = w.build_continuation_request(prepared, partial_text, model)
+    assert orig.model_dump() == before
+    assert cont.familyComplete is False
+    assert cont.tools is None
+    assert cont.toolConfig is None
+    assert len(cont.contents) == len(prepared.contents) + 2
+    assert cont.contents[-2].role == "model"
+    assert cont.contents[-2].parts[0].text == partial_text
+    assert cont.contents[-1].role == "user"
+    assert cont.contents[-1].parts[0].text == w.CONTINUATION_PROMPT
+
+    tc = cont.generationConfig.thinkingConfig
+    assert tc["thinkingLevel"] == "LOW"
+    for key in ("thinking_level", "level", "thinkingBudget", "thinking_budget", "budget", "mode"):
+        assert key not in tc
+    assert tc["includeThoughts"] is True
+    assert cont.generationConfig.temperature == 0.7
+    assert cont.generationConfig.maxOutputTokens == 16384
+
+    norm = normalize_gemini_request(cont, model)
+    assert norm.generation_config_overrides["thinking_config"] == [1, None, None, 1]
+
+    # prepare() must NOT re-inject member prompt or re-attach wrap tool
+    reprepared, remode = w.prepare(cont, model, stream=True, prefs=prefs)
+    assert remode == "native"
+    assert reprepared.tools is None
+    assert str(reprepared.model_dump()).count(secret_pref) == 1
+
+    # Privacy check: no user/model text in logs
+    assert "SYNTHETIC_USER_QUESTION" not in caplog.text
+    assert "SYNTHETIC_PARTIAL_MODEL_TEXT_" not in caplog.text
+    assert secret_pref not in caplog.text
+
+
+def test_build_continuation_request_without_config_and_with_wire_list_and_mcp_tools():
+    # No generationConfig at all
+    bare = request(contents=[{"role": "user", "parts": [{"text": "hello"}]}])
+    before_bare = bare.model_dump()
+    cont_bare = w.build_continuation_request(bare, "p" * 120, "models/gemini-3.8-flash")
+    assert bare.model_dump() == before_bare
+    assert cont_bare.generationConfig.thinkingConfig == {"thinkingLevel": "LOW"}
+    assert cont_bare.familyComplete is False
+    norm_bare = normalize_gemini_request(cont_bare, "gemini-3.8-flash")
+    assert norm_bare.generation_config_overrides["thinking_config"] == [1, None, None, 1]
+
+    # Wire list thinkingConfig is replaced cleanly without mutating original
+    wire_req = request(
+        generationConfig={"thinkingConfig": [1, None, None, 3], "temperature": 0.3},
+        tools=[{"functionDeclarations": [{"name": "client_tool"}]}],
+    )
+    before_wire = wire_req.model_dump()
+    cont_wire = w.build_continuation_request(wire_req, "p" * 120, MODEL)
+    assert wire_req.model_dump() == before_wire
+    assert cont_wire.generationConfig.thinkingConfig == {"thinkingLevel": "LOW"}
+    assert cont_wire.generationConfig.temperature == 0.3
+    # Non-wrap client MCP tools are preserved
+    assert cont_wire.tools is not None
+    assert cont_wire.tools[0].functionDeclarations[0]["name"] == "client_tool"
+
+
+def test_trim_continuation_overlap():
+    acc = "前文铺垫" + "x" * 300 + "第一句话已经说完，这是重叠尾巴。"
+    # Exact overlap >= 4 chars
+    assert w.trim_continuation_overlap(acc, "这是重叠尾巴。接下来是新内容。") == "接下来是新内容。"
+    # Overlap older than 240 chars window must NOT match
+    assert w.trim_continuation_overlap(acc, "前文铺垫新增内容") == "前文铺垫新增内容"
+    # Overlap < 4 chars (1..3 chars) must NOT trim
+    assert w.trim_continuation_overlap("结尾尾巴。", "尾巴。新") == "尾巴。新"
+    assert w.trim_continuation_overlap("abcde", "cdeXYZ") == "cdeXYZ"
+    assert w.trim_continuation_overlap("abcdef", "cdefXYZ") == "XYZ"
+    # Leading whitespace before unambiguous >=4 char overlap
+    assert w.trim_continuation_overlap("Hello world.", "\n\nworld. Next") == " Next"
+    assert w.trim_continuation_overlap("Hello world.", "  world. Next") == " Next"
+    # Leading whitespace with NO overlap is preserved untouched
+    assert w.trim_continuation_overlap("Hello world.", "\n\nNew paragraph.") == "\n\nNew paragraph."
+    # Exact match with leading newline keeps exact longest match
+    assert w.trim_continuation_overlap("line1\nline2", "\nline2\nline3") == "\nline3"
+    # Empty inputs
+    assert w.trim_continuation_overlap("", "incoming") == "incoming"
+    assert w.trim_continuation_overlap("accumulated", "") == ""
+
+
+def test_continuation_overlap_filter_streaming_and_flush():
+    acc = "开头内容。" + "这里是正好重叠的片段内容！"
+    flt = w.ContinuationOverlapFilter(acc)
+    # Chunked streaming across 200-char boundary
+    c1 = "这里是正好重叠的片段内容！" + "A" * 100
+    c2 = "B" * 120
+    c3 = "PASS_THROUGH_ZERO_COPY"
+    assert flt.feed("") == ""
+    assert flt.feed(c1) == ""
+    out2 = flt.feed(c2)
+    assert out2 == ("A" * 100 + "B" * 120)
+    assert flt.feed(c3) is c3
+    assert flt.flush() == ""
+
+    # Short continuation (<200 chars) released on flush()
+    short_flt = w.ContinuationOverlapFilter(acc)
+    assert short_flt.feed("这里是正好重叠的") == ""
+    assert short_flt.feed("片段内容！短结尾") == ""
+    assert short_flt.flush() == "短结尾"
+    assert short_flt.flush() == ""
+
+    # Exact 200 chars emits immediately without needing flush()
+    exact_flt = w.ContinuationOverlapFilter("12345678")
+    payload = "5678" + "Z" * 196
+    assert len(payload) == 200
+    assert exact_flt.feed(payload) == "Z" * 196
+    assert exact_flt.flush() == ""
+
+    # Empty accumulated passes through immediately
+    empty_flt = w.ContinuationOverlapFilter("")
+    chunk = "abc"
+    assert empty_flt.feed(chunk) is chunk
+    assert empty_flt.flush() == ""
+
+
+def test_merge_continuation_usage():
+    u1 = {
+        "prompt_tokens": 100,
+        "completion_tokens": 50,
+        "total_tokens": 150,
+        "cached_tokens": 20,
+        "completion_tokens_details": {"reasoning_tokens": 30, "visible_tokens": 20},
+    }
+    u2 = {
+        "prompt_tokens": 160,
+        "completion_tokens": 40,
+        "total_tokens": 200,
+        "cached_tokens": 10,
+        "completion_tokens_details": {"reasoning_tokens": 5, "visible_tokens": 35},
+    }
+    merged = w.merge_continuation_usage(u1, u2)
+    assert merged == {
+        "prompt_tokens": 260,
+        "completion_tokens": 90,
+        "total_tokens": 350,
+        "cached_tokens": 30,
+        "completion_tokens_details": {"reasoning_tokens": 35, "visible_tokens": 55},
+    }
+    assert u1["prompt_tokens"] == 100
+    assert u2["prompt_tokens"] == 160
+    assert w.merge_continuation_usage(None, u2) == u2
+    assert w.merge_continuation_usage(u1, None) == u1
+    assert w.merge_continuation_usage(None, None) is None
+
+
+@pytest.mark.asyncio
+async def test_buffer_plain_text_partial_sink_and_mark_partial_timeout(caplog):
+    from types import SimpleNamespace
+
+    from aistudio_api.family.usage import current_usage
+
+    caplog.set_level("INFO", logger=w.__name__)
+    buf = w.Buffer()
+    buf.plain.extend(["seg1-", "seg2"])
+    assert buf.plain_text() == "seg1-seg2"
+
+    # Backward-compatible 2-arg complete_events
+    assert await collect(("body", "ok"), ("finish_reason", 1), mode="buffer") == [
+        ("body", "ok"),
+        ("finish_reason", 1),
+    ]
+
+    # partial_sink captures accumulated plain text in buffer mode even on missing_finish
+    sink: list[str] = []
+
+    async def interrupted_buffer():
+        yield "thinking", "hidden"
+        yield "body", "SYNTHETIC_CHUNK_ONE-"
+        yield "body", "SYNTHETIC_CHUNK_TWO"
+
+    with pytest.raises(w.DeliveryError) as exc:
+        async for _ in w.complete_events(interrupted_buffer(), "buffer", partial_sink=sink):
+            pass
+    assert exc.value.status_code == 502
+    assert "".join(sink) == "SYNTHETIC_CHUNK_ONE-SYNTHETIC_CHUNK_TWO"
+    assert "SYNTHETIC_CHUNK_ONE" not in caplog.text
+    assert "SYNTHETIC_CHUNK_TWO" not in caplog.text
+
+    # partial_sink in native mode too
+    native_sink: list[str] = []
+
+    async def interrupted_native():
+        yield "body", "part-A"
+        yield "body", "part-B"
+
+    with pytest.raises(w.DeliveryError):
+        async for _ in w.complete_events(interrupted_native(), "native", partial_sink=native_sink):
+            pass
+    assert "".join(native_sink) == "part-Apart-B"
+
+    # mark_partial_timeout sets active usage.delivery = "partial_timeout"
+    w.mark_partial_timeout()  # safe no-op when no active usage
+    fake_usage = SimpleNamespace(delivery="unconfirmed")
+    tok = current_usage.set(fake_usage)
+    try:
+        w.mark_partial_timeout()
+        assert fake_usage.delivery == "partial_timeout"
+    finally:
+        current_usage.reset(tok)

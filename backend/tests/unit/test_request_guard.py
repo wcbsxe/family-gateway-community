@@ -11,10 +11,15 @@ from aistudio_api.api.schemas import GeminiGenerateContentRequest
 from aistudio_api.api.sse import iter_events_with_keepalive
 from aistudio_api.application import api_service_gemini as api
 from aistudio_api.family.request_guard import (
+    DEFAULT_FIRST_TOKEN_TIMEOUT_DETAIL,
     LIMITS,
+    POST_FIRST_BUFFERED_DEFAULT_S,
+    POST_FIRST_BUFFERED_LOW_S,
+    FirstTokenTimeoutError,
     Limits,
     RequestGuard,
     current_guard,
+    estimate_request_tokens,
     limits_for,
 )
 from aistudio_api.family.usage import current_usage
@@ -79,7 +84,7 @@ async def test_deadline_across_heartbeats(reason):
 
     result = [chunk async for chunk in api._guarded_stream(source(), guard)]
     assert "504" in result[-1]
-    assert {"first": "有效响应", "idle": "进展", "total": "总时长"}[reason] in result[
+    assert {"first": "未开始思考", "idle": "进展", "total": "总时长"}[reason] in result[
         -1
     ]
     assert closed.is_set() and current_guard.get() is None
@@ -304,7 +309,9 @@ async def test_retry_resets_active_watch_timer_without_faking_seen(stream):
             assert guard_first.seen is False
             await asyncio.sleep(0.28)
     assert exc_first.value.status_code == 504
-    assert "有效响应" in exc_first.value.detail
+    assert isinstance(exc_first.value, FirstTokenTimeoutError)
+    assert exc_first.value.first_token_timeout is True
+    assert exc_first.value.detail == DEFAULT_FIRST_TOKEN_TIMEOUT_DETAIL
 
     # Same watch still enforces original total end deadline
     guard_total = RequestGuard(Limits(0.8, 1.0, 0.22), stream=stream, buffered=False)
@@ -435,3 +442,169 @@ async def test_streaming_continuation_resets_guard_round_deadline():
             events.append(ev)
     assert sent == 2
     assert any(k == "body" and v == "part2" for k, v in events)
+
+
+@pytest.mark.parametrize(
+    ("model", "chars", "expected_first"),
+    [
+        ("gemini-3.8-flash", 100, 90.0),
+        ("models/gemini-3.8-flash", 100, 90.0),
+        ("gemini-helium", 100, 90.0),
+        ("gemini-4-hydrogen", 100, 90.0),
+        ("gemini-3.5-flash-lite", 100, 90.0),
+        ("gemini-4-neon", 100, 120.0),
+        ("gemini-4-neon", 800_000, 150.0),
+        ("gemini-4-carbon", 100, 150.0),
+        ("gemini-4-carbon", 800_000, 180.0),
+    ],
+)
+def test_tiered_limits_for_model_and_long_context(model, chars, expected_first):
+    req_high = GeminiGenerateContentRequest.model_validate(
+        {
+            "contents": [{"role": "user", "parts": [{"text": "a" * chars}]}],
+            "familyComplete": True,
+            "generationConfig": {"thinkingConfig": {"thinkingLevel": "high"}},
+        }
+    )
+    lim_high = limits_for(req_high, model=model)
+    assert lim_high.first == expected_first
+    assert lim_high.idle == LIMITS[True, False].idle
+    assert lim_high.total == LIMITS[True, False].total
+    assert lim_high.post_first_buffered == POST_FIRST_BUFFERED_DEFAULT_S == 600.0
+
+    req_low = GeminiGenerateContentRequest.model_validate(
+        {
+            "contents": [{"role": "user", "parts": [{"text": "a" * chars}]}],
+            "familyComplete": True,
+            "generationConfig": {"thinkingConfig": {"thinkingLevel": "low"}},
+        }
+    )
+    lim_low = limits_for(req_low, model=model)
+    assert lim_low.first == expected_first
+    assert lim_low.post_first_buffered == POST_FIRST_BUFFERED_LOW_S == 550.0
+
+
+def test_tiered_limits_env_overrides_and_backward_compat(monkeypatch):
+    # 3-arg Limits remains backward compatible
+    lim3 = Limits(10, 20, 30)
+    assert lim3.first == 10 and lim3.idle == 20 and lim3.total == 30
+    assert lim3.post_first_buffered is None
+    # limits_for(req) without model stays identical to legacy LIMITS table
+    assert limits_for(request(True, "low")) == LIMITS[True, True]
+    assert limits_for(request(False, "high"), model=None) == LIMITS[False, False]
+
+    monkeypatch.setenv("FAMILY_FIRST_TIMEOUT_FAST_S", "45")
+    monkeypatch.setenv("FAMILY_FIRST_TIMEOUT_NEON_S", "75")
+    monkeypatch.setenv("FAMILY_FIRST_TIMEOUT_NEON_LONG_S", "95")
+    monkeypatch.setenv("FAMILY_FIRST_TIMEOUT_CARBON_S", "105")
+    monkeypatch.setenv("FAMILY_FIRST_TIMEOUT_CARBON_LONG_S", "135")
+    monkeypatch.setenv("FAMILY_LONG_CONTEXT_TOKEN_THRESHOLD", "100")
+
+    short_req = request(False, "high")
+    long_req = GeminiGenerateContentRequest.model_validate(
+        {"contents": [{"role": "user", "parts": [{"text": "x" * 400}]}]}
+    )
+    assert estimate_request_tokens(long_req) >= 100
+    assert limits_for(short_req, model="gemini-3.8-flash").first == 45.0
+    assert limits_for(short_req, model="gemini-4-neon").first == 75.0
+    assert limits_for(long_req, model="gemini-4-neon").first == 95.0
+    assert limits_for(short_req, model="gemini-4-carbon").first == 105.0
+    assert limits_for(long_req, model="gemini-4-carbon").first == 135.0
+    # Invalid env falls back safely
+    monkeypatch.setenv("FAMILY_FIRST_TIMEOUT_FAST_S", "not-a-number")
+    assert limits_for(short_req, model="gemini-3.8-flash").first == 90.0
+
+
+def test_estimate_request_tokens_counts_system_tools_and_media_without_logging(caplog):
+    caplog.set_level("DEBUG")
+    log_marker = "SYNTHETIC_LOG_MARKER_ABC123"
+    req = GeminiGenerateContentRequest.model_validate(
+        {
+            "systemInstruction": {"role": "user", "parts": [{"text": log_marker}]},
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": "x" * 400},
+                        {"inlineData": {"mimeType": "image/png", "data": "AAAA" * 1000}},
+                    ],
+                }
+            ],
+            "tools": [{"functionDeclarations": [{"name": "search", "description": "s" * 400}]}],
+        }
+    )
+    est = estimate_request_tokens(req)
+    assert est >= 258 + 200
+    assert est < 1000  # media base64 payload bytes are not miscounted as text
+    assert log_marker not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_post_first_buffered_protects_wrap_and_buffer_after_thinking():
+    # first is short (0.05s), idle is short (0.04s), post_first_buffered is longer (0.30s)
+    guard = RequestGuard(
+        Limits(0.05, 0.04, 1.0, post_first_buffered=0.30),
+        stream=True,
+        buffered=True,
+    )
+    guard.observe([("thinking", "x")], None)
+    assert guard.seen is True
+    async with guard.watch():
+        await asyncio.sleep(0.12)  # exceeds both first (0.05s) and idle (0.04s)
+
+    # Non-stream also honors post_first_buffered
+    ns_guard = RequestGuard(
+        Limits(0.05, 0.04, 1.0, post_first_buffered=0.30),
+        stream=False,
+        buffered=False,
+    )
+    ns_guard.observe([("thinking", "x")], None)
+    async with ns_guard.watch():
+        await asyncio.sleep(0.12)
+
+    # Native streaming continues using idle
+    native_guard = RequestGuard(
+        Limits(0.50, 0.04, 1.0, post_first_buffered=0.30),
+        stream=True,
+        buffered=False,
+    )
+    native_guard.observe([("thinking", "x")], None)
+    with pytest.raises(HTTPException) as exc:
+        async with native_guard.watch():
+            await asyncio.sleep(0.10)
+    assert exc.value.status_code == 504
+    assert not isinstance(exc.value, FirstTokenTimeoutError)
+    assert "进展" in exc.value.detail
+
+
+@pytest.mark.asyncio
+async def test_first_token_timeout_error_vs_idle_and_total():
+    # First-token timeout raises FirstTokenTimeoutError
+    g_first = RequestGuard(Limits(0.05, 1.0, 2.0, 5.0), stream=True, buffered=True)
+    err_first = g_first.error()
+    assert isinstance(err_first, FirstTokenTimeoutError)
+    assert err_first.status_code == 504
+    assert err_first.first_token_timeout is True
+    assert err_first.detail == (
+        "连续 3 次上游排队均未开始思考，已主动取消等待。"
+        "当前该模型节点较拥挤，建议稍等片刻重试，或先切换低思考档位 / 其他模型。"
+    )
+    assert FirstTokenTimeoutError(attempts=2).detail.startswith("连续 2 次上游排队")
+    assert FirstTokenTimeoutError("自定义超时").detail == "自定义超时"
+
+    # Idle timeout is plain HTTPException(504), not FirstTokenTimeoutError
+    g_idle = RequestGuard(Limits(1.0, 0.05, 2.0), stream=True, buffered=False)
+    g_idle.progress()
+    err_idle = g_idle.error()
+    assert type(err_idle) is HTTPException
+    assert err_idle.status_code == 504
+    assert not getattr(err_idle, "first_token_timeout", False)
+    assert "进展" in err_idle.detail
+
+    # Total timeout is plain HTTPException(504), not FirstTokenTimeoutError
+    g_total = RequestGuard(Limits(2.0, 2.0, 0.05), stream=True, buffered=False)
+    err_total = g_total.error()
+    assert type(err_total) is HTTPException
+    assert err_total.status_code == 504
+    assert not getattr(err_total, "first_token_timeout", False)
+    assert "总时长" in err_total.detail
