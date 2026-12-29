@@ -131,9 +131,19 @@ function mergeCongestion(cache, groupKey, fresh, now = Date.now()) {
   return {window_min: 15, models};
 }
 
-const {GROUPS: groups, loadRoster: roster} = require('./family-roster');
-async function dashboard(port,signal,members,congestionCache){
-  const views=await Promise.all(groups.map(async group=>{
+const {activeGroups, loadRoster: roster, readCredential, resolveGroupRoute} = require('./family-roster');
+function resolveMemberTarget(group, usagePort, primaryKey, multiGroup) {
+  if (!multiGroup) return {endpoint: usagePort, channel: primaryKey};
+  const route = resolveGroupRoute(group, usagePort);
+  const channel = route.suffix ? readCredential(route.channelCredential) : primaryKey;
+  return {endpoint: route.endpoint, channel};
+}
+function resolveAdminTarget(group, usagePort, multiGroup) {
+  const route = resolveGroupRoute(multiGroup ? group : undefined, usagePort);
+  return {endpoint: route.endpoint, controlKey: readCredential(route.controlCredential)};
+}
+async function dashboard(port,signal,members,active,congestionCache){
+  const views=await Promise.all(active.map(async group=>{
     try{
       const view=await device.overview(port,AbortSignal.any([signal,AbortSignal.timeout(3200)]),group,members[group].length);
       for(const row of view.lines){
@@ -175,19 +185,19 @@ function handler(authPort, usagePort, key) {
     try {
       const suffix = query(req.url);
       const {member,admin,group,role} = await identity(req, authPort, controller.signal);
-      const members=process.env.FAMILY_PANEL_SOCKET?roster():null;
+      const active=activeGroups();
+      const members=active?roster():null;
       if (admin) {
-        if(members)return send(200,await dashboard(usagePort,controller.signal,members,congestionCache));
+        if(members)return send(200,await dashboard(usagePort,controller.signal,members,active,congestionCache));
         const overview=await device.overview(usagePort,controller.signal);
         for(const row of overview.lines)row.quota=quota(row.quota);
         return send(200,{...overview,congestion:mergeCongestion(congestionCache,'single',overview.congestion)});
       }
-      if(members && (role!==1||!groups.includes(group)||!members[group].some(m=>String(m.id)===member)))
+      if(members && (role!==1||!active.includes(group)||!members[group].some(m=>String(m.id)===member)))
         throw new FamilyError(403,'未加入此家庭组');
-      const second=members && group==='family02';
-      const channel=second?fs.readFileSync(process.env.CREDENTIALS_DIRECTORY+'/family-channel-02','utf8').trim():key;
-      const {status, body} = await readLocal(second?process.env.FAMILY_PANEL_SOCKET:usagePort, '/api/family/me/usage' + suffix,
-        {'x-family-member':member, 'x-goog-api-key':channel}, controller.signal);
+      const target=resolveMemberTarget(group,usagePort,key,Boolean(members));
+      const {status, body} = await readLocal(target.endpoint, '/api/family/me/usage' + suffix,
+        {'x-family-member':member, 'x-goog-api-key':target.channel}, controller.signal);
       if (status === 403) throw new FamilyError(403, '成员未绑定或线路已暂停');
       if (status === 400) throw new FamilyError(400, '时间范围无效');
       if (status !== 200) throw new Error('ledger unavailable');
@@ -265,8 +275,9 @@ function cookiesHandler(authPort, usagePort, key, opts = {}) {
     res.once('close', () => controller.abort());
     try {
       const {member,admin,group,role} = await identity(req, authPort, controller.signal);
-      const members = process.env.FAMILY_PANEL_SOCKET ? roster() : null;
-      if (!admin && members && (role !== 1 || !groups.includes(group) || !members[group].some(m => String(m.id) === member))) {
+      const active = activeGroups();
+      const members = active ? roster() : null;
+      if (!admin && members && (role !== 1 || !active.includes(group) || !members[group].some(m => String(m.id) === member))) {
         throw new FamilyError(403, '未加入此家庭组');
       }
 
@@ -290,7 +301,7 @@ function cookiesHandler(authPort, usagePort, key, opts = {}) {
       if (admin) {
         let targetGroup;
         if (members) {
-          if (!groups.includes(parsed.group)) throw new FamilyError(400, '请指定有效的家庭组');
+          if (!active.includes(parsed.group)) throw new FamilyError(400, '请指定有效的家庭组');
           targetGroup = parsed.group;
           if (!Number.isInteger(parsed.slot) || parsed.slot < 1 || parsed.slot > members[targetGroup].length) {
             throw new FamilyError(400, '槽位编号无效');
@@ -303,22 +314,15 @@ function cookiesHandler(authPort, usagePort, key, opts = {}) {
             throw new FamilyError(400, '槽位编号无效');
           }
         }
-        const second = Boolean(members && targetGroup === 'family02');
-        const ctrlKey = fs.readFileSync(
-          process.env.CREDENTIALS_DIRECTORY + '/family-control' + (second ? '-02' : ''),
-          'utf8'
-        ).trim();
-        targetEndpoint = second ? process.env.FAMILY_PANEL_SOCKET : usagePort;
+        const target = resolveAdminTarget(targetGroup, usagePort, Boolean(members));
+        targetEndpoint = target.endpoint;
         targetPath = '/api/family/control/' + parsed.slot + '/cookies';
-        targetHeaders = {'x-family-control': ctrlKey, 'content-type': 'application/json'};
+        targetHeaders = {'x-family-control': target.controlKey, 'content-type': 'application/json'};
       } else {
-        const second = Boolean(members && group === 'family02');
-        const channel = second
-          ? fs.readFileSync(process.env.CREDENTIALS_DIRECTORY + '/family-channel-02', 'utf8').trim()
-          : key;
-        targetEndpoint = second ? process.env.FAMILY_PANEL_SOCKET : usagePort;
+        const target = resolveMemberTarget(group, usagePort, key, Boolean(members));
+        targetEndpoint = target.endpoint;
         targetPath = '/api/family/me/cookies';
-        targetHeaders = {'x-family-member': member, 'x-goog-api-key': channel, 'content-type': 'application/json'};
+        targetHeaders = {'x-family-member': member, 'x-goog-api-key': target.channel, 'content-type': 'application/json'};
       }
       const remainingTotal = timeoutMs - (Date.now() - startedAt);
       if (remainingTotal <= 500) {
@@ -450,20 +454,18 @@ function prefsHandler(authPort, usagePort, key, opts = {}) {
     res.once('close', () => controller.abort());
     try {
       const {member,admin,group,role} = await identity(req, authPort, controller.signal);
-      const members = process.env.FAMILY_PANEL_SOCKET ? roster() : null;
-      if (!admin && members && (role !== 1 || !groups.includes(group) || !members[group].some(m => String(m.id) === member))) {
+      const active = activeGroups();
+      const members = active ? roster() : null;
+      if (!admin && members && (role !== 1 || !active.includes(group) || !members[group].some(m => String(m.id) === member))) {
         throw new FamilyError(403, '未加入此家庭组');
       }
       if (req.method === 'GET') {
         if (admin) throw new FamilyError(403, '管理员请在面板查看组开关和成员偏好摘要');
-        const second = Boolean(members && group === 'family02');
-        const channel = second
-          ? fs.readFileSync(process.env.CREDENTIALS_DIRECTORY + '/family-channel-02', 'utf8').trim()
-          : key;
+        const target = resolveMemberTarget(group, usagePort, key, Boolean(members));
         const {status, body} = await readLocal(
-          second ? process.env.FAMILY_PANEL_SOCKET : usagePort,
+          target.endpoint,
           '/api/family/me/prefs',
-          {'x-family-member': member, 'x-goog-api-key': channel},
+          {'x-family-member': member, 'x-goog-api-key': target.channel},
           controller.signal,
           undefined,
           true
@@ -500,7 +502,7 @@ function prefsHandler(authPort, usagePort, key, opts = {}) {
       if (admin) {
         let targetGroup;
         if (members) {
-          if (!groups.includes(parsed.group)) throw new FamilyError(400, '请指定有效的家庭组');
+          if (!active.includes(parsed.group)) throw new FamilyError(400, '请指定有效的家庭组');
           targetGroup = parsed.group;
         } else if (parsed.group !== undefined && parsed.group !== null && parsed.group !== '') {
           throw new FamilyError(400, '请指定有效的家庭组');
@@ -508,15 +510,11 @@ function prefsHandler(authPort, usagePort, key, opts = {}) {
         if (typeof parsed.retry_enabled !== 'boolean' || typeof parsed.inject_enabled !== 'boolean') {
           throw new FamilyError(400, '组开关参数无效');
         }
-        const second = Boolean(members && targetGroup === 'family02');
-        const ctrlKey = fs.readFileSync(
-          process.env.CREDENTIALS_DIRECTORY + '/family-control' + (second ? '-02' : ''),
-          'utf8'
-        ).trim();
+        const target = resolveAdminTarget(targetGroup, usagePort, Boolean(members));
         const {status, body} = await readLocal(
-          second ? process.env.FAMILY_PANEL_SOCKET : usagePort,
+          target.endpoint,
           '/api/family/control/prefs',
-          {'x-family-control': ctrlKey, 'content-type': 'application/json'},
+          {'x-family-control': target.controlKey, 'content-type': 'application/json'},
           controller.signal,
           JSON.stringify({retry_enabled: parsed.retry_enabled, inject_enabled: parsed.inject_enabled}),
           true
@@ -544,10 +542,7 @@ function prefsHandler(authPort, usagePort, key, opts = {}) {
       if (parsed.inject_enabled && !parsed.inject_text.trim()) {
         throw new FamilyError(400, '开启提示词注入前请先填写注入词');
       }
-      const second = Boolean(members && group === 'family02');
-      const channel = second
-        ? fs.readFileSync(process.env.CREDENTIALS_DIRECTORY + '/family-channel-02', 'utf8').trim()
-        : key;
+      const target = resolveMemberTarget(group, usagePort, key, Boolean(members));
       const payload = JSON.stringify({
         retry_mode: parsed.retry_mode,
         inject_enabled: parsed.inject_enabled,
@@ -556,9 +551,9 @@ function prefsHandler(authPort, usagePort, key, opts = {}) {
         inject_skip_non_stream: parsed.inject_skip_non_stream,
       });
       const {status, body} = await readLocal(
-        second ? process.env.FAMILY_PANEL_SOCKET : usagePort,
+        target.endpoint,
         '/api/family/me/prefs',
-        {'x-family-member': member, 'x-goog-api-key': channel, 'content-type': 'application/json'},
+        {'x-family-member': member, 'x-goog-api-key': target.channel, 'content-type': 'application/json'},
         controller.signal,
         payload,
         true

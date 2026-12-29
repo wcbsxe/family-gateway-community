@@ -109,7 +109,7 @@ def test_production_capacity_six_exclusive_and_expand(tmp_path, monkeypatch):
         b.pause(slot, False)
     b.close()
 
-    for bad in ("4", "7", "10", "abc", ""):
+    for bad in ("4", "9", "10", "abc", ""):
         monkeypatch.setenv("FAMILY_CAPACITY", bad)
         with pytest.raises(ValueError, match="FAMILY_CAPACITY"):
             Bindings(path)
@@ -159,3 +159,48 @@ def test_production_refuses_slot_capacity_downgrade(monkeypatch, tmp_path):
     reopened = Bindings(db_path)
     assert reopened.members() == [12]
     reopened.close()
+
+
+def test_production_capacity_expand_six_to_seven_and_refuse_downgrade(tmp_path, monkeypatch):
+    path = tmp_path / "expand7.db"
+    monkeypatch.setenv("FAMILY_PROFILE", "production")
+    monkeypatch.setenv("FAMILY_CAPACITY", "6")
+    b = Bindings(path)
+    for slot in range(1, 7):
+        b.bind(slot, slot + 1, f"account{slot}")
+        b.pause(slot, False)
+    b.close()
+
+    monkeypatch.setenv("FAMILY_CAPACITY", "7")
+    b7 = Bindings(path)
+    assert b7.capacity == 7 and not b7.allow_shared
+    assert b7.db.execute("SELECT id, paused FROM slots ORDER BY id").fetchall() == [
+        (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 1),
+    ]
+    assert b7.members() == [2, 3, 4, 5, 6, 7]
+    with pytest.raises(ValueError):
+        b7.bind(7, 1, "account7")
+    with pytest.raises(ValueError):
+        b7.bind(7, 20, "account7", shared=True)
+    b7.bind(7, 20, "account7")
+    assert len(channel_rules(b7.members())) == 9
+    with pytest.raises(ValueError):
+        channel_rules([2, 3, 4, 5, 6, 7, 8, 9])
+    b7.pause(7, False)
+    with b7.acquire(20) as binding:
+        assert binding.slot == 7 and binding.account == "account7" and not binding.shared
+    b7.close()
+
+    monkeypatch.setenv("FAMILY_CAPACITY", "6")
+    with pytest.raises(ValueError, match="capacity mismatch"):
+        Bindings(path)
+
+    monkeypatch.setenv("FAMILY_CAPACITY", "8")
+    b8 = Bindings(path)
+    assert b8.capacity == 8
+    assert b8.db.execute("SELECT id, paused FROM slots WHERE id=8").fetchone() == (8, 1)
+    b8.close()
+
+    monkeypatch.setenv("FAMILY_CAPACITY", "9")
+    with pytest.raises(ValueError, match="FAMILY_CAPACITY"):
+        Bindings(path)

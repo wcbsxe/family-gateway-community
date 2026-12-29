@@ -11,11 +11,14 @@ def testing() -> bool:
     return mode == "testing"
 
 
+PRODUCTION_CAPACITIES = ("5", "6", "7", "8")
+
+
 def capacity() -> int:
     if testing():
         return 10
     raw = os.environ.get("FAMILY_CAPACITY", "5")
-    if raw not in ("5", "6"):
+    if raw not in PRODUCTION_CAPACITIES:
         raise ValueError("invalid FAMILY_CAPACITY")
     return int(raw)
 

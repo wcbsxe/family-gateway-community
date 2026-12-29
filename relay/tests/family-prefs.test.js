@@ -168,3 +168,105 @@ test('prefsHandler routes dual-group member prefs and admin group switches safel
     body: JSON.stringify({group: 'bad', retry_enabled: false, inject_enabled: true}),
   })).status, 400);
 });
+
+test('prefsHandler routes 3-group FAMILY_PANEL_SOCKETS and fails closed on invalid config', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prefs3-'));
+  const makeSock = tag => process.platform === 'win32'
+    ? '\\\\.\\pipe\\' + tag + '-' + crypto.randomUUID()
+    : path.join(dir, tag + '.sock');
+  const sock2 = makeSock('pfg02');
+  const sock3 = makeSock('pfg03');
+  const prev = {
+    CREDENTIALS_DIRECTORY: process.env.CREDENTIALS_DIRECTORY,
+    FAMILY_PANEL_SOCKET: process.env.FAMILY_PANEL_SOCKET,
+    FAMILY_PANEL_SOCKETS: process.env.FAMILY_PANEL_SOCKETS,
+  };
+  process.env.CREDENTIALS_DIRECTORY = dir;
+  delete process.env.FAMILY_PANEL_SOCKET;
+  process.env.FAMILY_PANEL_SOCKETS = `family03=${sock3},family02=${sock2}`;
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+
+  const list = (start, n) => Array.from({length: n}, (_, i) => ({id: start + i, name: 'm' + (start + i)}));
+  fs.writeFileSync(path.join(dir, 'family-roster'), JSON.stringify({family01: list(2, 6), family02: list(10, 6), family03: list(20, 5)}));
+  fs.writeFileSync(path.join(dir, 'family-channel-02'), 'chan2');
+  fs.writeFileSync(path.join(dir, 'family-channel-03'), 'chan3');
+  fs.writeFileSync(path.join(dir, 'family-control'), 'ctrl1');
+  fs.writeFileSync(path.join(dir, 'family-control-02'), 'ctrl2');
+  fs.writeFileSync(path.join(dir, 'family-control-03'), 'ctrl3');
+
+  let currentUser = {id: 20, group: 'family03', role: 1, status: 1};
+  const auth = await listen(t, (req, res) => {
+    res.writeHead(200, {'content-type': 'application/json'});
+    res.end(JSON.stringify({success: true, data: req.url.endsWith('/sessions') ? [{current: true}] : currentUser}));
+  });
+
+  const calls = [];
+  const backend = label => async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    calls.push({label, method: req.method, url: req.url, headers: req.headers});
+    res.writeHead(200, {'content-type': 'application/json'});
+    if (req.url === '/api/family/control/prefs') {
+      const b = JSON.parse(raw);
+      res.end(JSON.stringify({ok: true, group_prefs: {retry_enabled: b.retry_enabled, inject_enabled: b.inject_enabled}}));
+      return;
+    }
+    res.end(JSON.stringify({
+      retry_mode: 'safe', inject_enabled: false, inject_position: 'user_tail',
+      inject_text: '', inject_skip_non_stream: true,
+      group_retry_enabled: true, group_inject_enabled: true,
+    }));
+  };
+  const fg1 = await listen(t, backend('fg1'));
+  const s2 = http.createServer(backend('fg2'));
+  const s3 = http.createServer(backend('fg3'));
+  await new Promise(resolve => s2.listen(sock2, resolve));
+  await new Promise(resolve => s3.listen(sock3, resolve));
+  t.after(() => { s2.close(); s2.closeAllConnections(); s3.close(); s3.closeAllConnections(); });
+
+  const port = await listen(t, prefsHandler(auth, fg1, 'chan1', {maxAttempts: 10}));
+  const url = 'http://127.0.0.1:' + port + '/family/api/prefs';
+  const h = {Authorization: 'Bearer tok', 'Content-Type': 'application/json'};
+
+  // family03 member GET/POST
+  assert.equal((await fetch(url, {headers: {Authorization: 'Bearer tok'}})).status, 200);
+  assert.equal(calls.at(-1).label, 'fg3');
+  assert.equal(calls.at(-1).headers['x-goog-api-key'], 'chan3');
+  assert.equal((await fetch(url, {
+    method: 'POST', headers: h,
+    body: JSON.stringify({retry_mode: 'safe', inject_enabled: false, inject_position: 'user_tail', inject_text: '', inject_skip_non_stream: true}),
+  })).status, 200);
+  assert.equal(calls.at(-1).label, 'fg3');
+  assert.equal(calls.at(-1).headers['x-goog-api-key'], 'chan3');
+
+  // Unconfigured family04 rejected for member
+  currentUser = {id: 30, group: 'family04', role: 1, status: 1};
+  assert.equal((await fetch(url, {headers: {Authorization: 'Bearer tok'}})).status, 403);
+
+  // Admin POST toggles family03 switch with ctrl3, rejects unconfigured family04
+  currentUser = {id: 1, group: 'default', role: 100, status: 1};
+  const rAdm = await fetch(url, {
+    method: 'POST', headers: h,
+    body: JSON.stringify({group: 'family03', retry_enabled: true, inject_enabled: false}),
+  });
+  assert.equal(rAdm.status, 200);
+  assert.equal(calls.at(-1).label, 'fg3');
+  assert.equal(calls.at(-1).headers['x-family-control'], 'ctrl3');
+  assert.equal((await fetch(url, {
+    method: 'POST', headers: h,
+    body: JSON.stringify({group: 'family04', retry_enabled: true, inject_enabled: false}),
+  })).status, 400);
+
+  // Malformed FAMILY_PANEL_SOCKETS fails closed with 503
+  process.env.FAMILY_PANEL_SOCKETS = 'family01=/bad.sock';
+  assert.equal((await fetch(url, {
+    method: 'POST', headers: h,
+    body: JSON.stringify({group: 'family02', retry_enabled: true, inject_enabled: false}),
+  })).status, 503);
+});

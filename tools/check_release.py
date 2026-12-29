@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGES = {
+    "relay/panel/logo.svg": "e32a3b1eef0aa28c2eb9a616a662fdeef95b45c7ca1b3d37fdad0bd22befadb6",
     "docs/testers/tester-1.png": "a961d2d83c021fd0d1bee46ddd3cbbc8c757422533789eb327d6cfbdeb772932",
     "docs/testers/tester-2.png": "659e91508471a04781c3501e5f09331027560d35e8f3a8f3a7a9d94c3590ae82",
     "docs/testers/tester-3.png": "dff979db96e9f774ef80651822b71ef62633ea7fd4c7c54928c8183dc9646746",
@@ -35,6 +36,7 @@ TYPES = {
     "patches": {".patch"},
 }
 EXACT = {
+    "relay/panel/styles.css",
     "config/production.env.example",
     "config/testing.env.example",
     "relay/family-device/package.json",

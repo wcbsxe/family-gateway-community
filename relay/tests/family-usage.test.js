@@ -156,6 +156,8 @@ test('family-roster 单源校验拒绝非法名单并联动 fail-closed', async 
   });
   assert.equal(groupCapacity('family01', valid(6, 5)), 6);
   assert.equal(groupCapacity('family02', valid(6, 5)), 5);
+  assert.equal(groupCapacity('family01', valid(7, 5)), 7);
+  assert.equal(groupCapacity('family01', valid(8, 6)), 8);
 
   const dup = valid(5, 5);
   dup.family02[0].id = dup.family01[0].id;
@@ -163,7 +165,7 @@ test('family-roster 单源校验拒绝非法名单并联动 fail-closed', async 
   badAdmin.family01[0].id = 1;
   const badName = valid(5, 5);
   badName.family02[0].name = '   ';
-  for (const bad of [null, [], dup, badAdmin, badName, valid(7, 5), valid(4, 5)]) {
+  for (const bad of [null, [], dup, badAdmin, badName, valid(9, 5), valid(4, 5)]) {
     assert.throws(() => validateRoster(bad));
   }
 
@@ -492,4 +494,215 @@ test('排队无回执估算字段白名单校验、缺省兼容与越界拒绝',
   };
   r = await fetch(base, {headers});
   assert.equal(r.status, 503);
+});
+
+test('多组 FAMILY_PANEL_SOCKETS 支持三组/五组路由、乱序排序、单组离线隔离与续期路由', async t => {
+  const {cookiesHandler} = require('../family-usage');
+  const {
+    activeGroups,
+    getPanelSockets,
+    groupCapacity,
+    validateRoster,
+  } = require('../family-roster');
+  const os = require('node:os');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-multi-'));
+  const makeSock = tag => process.platform === 'win32'
+    ? '\\\\.\\pipe\\' + tag + '-' + crypto.randomUUID()
+    : path.join(dir, tag + '.sock');
+  const sock2 = makeSock('fg02');
+  const sock3 = makeSock('fg03');
+  const sock4 = makeSock('fg04');
+  const sock5 = makeSock('fg05');
+
+  const savedEnv = {
+    CREDENTIALS_DIRECTORY: process.env.CREDENTIALS_DIRECTORY,
+    STATE_DIRECTORY: process.env.STATE_DIRECTORY,
+    FAMILY_PANEL_SOCKET: process.env.FAMILY_PANEL_SOCKET,
+    FAMILY_PANEL_SOCKETS: process.env.FAMILY_PANEL_SOCKETS,
+  };
+  t.after(() => {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+
+  // 严格配置校验：非法条目、重复组、冲突 legacy 变量
+  delete process.env.FAMILY_PANEL_SOCKET;
+  for (const bad of [
+    'badentry',
+    'family02=/a.sock,',
+    'family01=/a.sock',
+    'family00=/a.sock',
+    'family3=/a.sock',
+    'family100=/a.sock',
+    'family02=/a.sock,family02=/b.sock',
+    'family02=/a.sock,family03=/a.sock',
+    'family02=/a.sock;family03=/b.sock',
+    'family02=/a.sock family03=/b.sock',
+    'family02=http://127.0.0.1:18822',
+    'family02=18822',
+    '   ',
+    'family02=   ',
+  ]) {
+    process.env.FAMILY_PANEL_SOCKETS = bad;
+    assert.throws(() => getPanelSockets(), bad);
+  }
+  delete process.env.FAMILY_PANEL_SOCKETS;
+  process.env.FAMILY_PANEL_SOCKET = '   ';
+  assert.throws(() => getPanelSockets());
+  process.env.FAMILY_PANEL_SOCKET = '18822';
+  assert.throws(() => getPanelSockets());
+  process.env.FAMILY_PANEL_SOCKETS = `family03=${sock3},family02=${sock2}`;
+  process.env.FAMILY_PANEL_SOCKET = sock3;
+  assert.throws(() => getPanelSockets());
+  // 匹配 legacy 值时允许平滑迁移
+  process.env.FAMILY_PANEL_SOCKET = sock2;
+  assert.deepEqual(activeGroups(), ['family01', 'family02', 'family03']);
+
+  // 五组乱序输入应按数字顺序排序
+  delete process.env.FAMILY_PANEL_SOCKET;
+  process.env.FAMILY_PANEL_SOCKETS = `family05=${sock5},family03=${sock3},family02=${sock2},family04=${sock4}`;
+  assert.deepEqual(activeGroups(), ['family01', 'family02', 'family03', 'family04', 'family05']);
+
+  const list = (start, n) => Array.from({length: n}, (_, i) => ({id: start + i, name: 'm' + (start + i)}));
+  const roster5 = {
+    family01: list(2, 6),
+    family02: list(10, 6),
+    family03: list(20, 5),
+    family04: list(30, 5),
+    family05: list(40, 5),
+  };
+  assert.equal(groupCapacity('family01', roster5), 6);
+  assert.equal(groupCapacity('family03', roster5), 5);
+  assert.equal(groupCapacity('family05', roster5), 5);
+
+  const dupCross = JSON.parse(JSON.stringify(roster5));
+  dupCross.family05[0].id = dupCross.family01[0].id;
+  assert.throws(() => validateRoster(dupCross));
+  const missingKey = JSON.parse(JSON.stringify(roster5));
+  delete missingKey.family05;
+  assert.throws(() => validateRoster(missingKey));
+  const extraKey = {...roster5, family06: list(50, 5)};
+  assert.throws(() => validateRoster(extraKey));
+
+  process.env.CREDENTIALS_DIRECTORY = dir;
+  process.env.STATE_DIRECTORY = dir;
+  fs.writeFileSync(path.join(dir, 'family-roster'), JSON.stringify(roster5));
+  fs.writeFileSync(path.join(dir, 'family-control'), 'ctrl-01');
+  for (const s of ['02', '03', '04', '05']) {
+    fs.writeFileSync(path.join(dir, 'family-channel-' + s), 'chan-' + s);
+    fs.writeFileSync(path.join(dir, 'family-control-' + s), 'ctrl-' + s);
+  }
+
+  let currentUser = {id: 20, group: 'family03', role: 1, status: 1};
+  const auth = await listen(t, (req, res) => {
+    res.writeHead(200, {'content-type': 'application/json'});
+    res.end(JSON.stringify({success: true, data: req.url.endsWith('sessions') ? [{current: true}] : currentUser}));
+  });
+
+  const seen = [];
+  const makeBackend = (label, cap, offline = false) => async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    seen.push({label, url: req.url, member: req.headers['x-family-member'], chan: req.headers['x-goog-api-key'], ctrl: req.headers['x-family-control'], body: raw});
+    if (offline) {
+      res.writeHead(500, {'content-type': 'application/json'});
+      res.end('{}');
+      return;
+    }
+    res.writeHead(200, {'content-type': 'application/json'});
+    if (req.url === '/api/family/control') {
+      res.end(JSON.stringify({
+        accounts: [],
+        lines: [],
+        capacity: cap,
+        allow_shared: false,
+        congestion: {window_min: 15, models: {'gemini-4-carbon': {overloaded: 1, succeeded: 1, last_overloaded_ms: Date.now(), avg_wait_s: 60}}},
+      }));
+      return;
+    }
+    if (req.url.endsWith('/cookies')) {
+      res.end(JSON.stringify({ok: true, cookie_count: 2, verified: true, verify_note: 'ok', health: {state: 'ok', cooldowns: {}}}));
+      return;
+    }
+    const zero = {requests: 0, not_sent: 0, open_requests: 0, interrupted: 0, attempts: 0, retries: 0,
+      continuations: 0, reported: 0, unknown: 0, pending: 0, input_tokens: 0, output_tokens: 0,
+      cached_tokens: 0, thinking_tokens: 0, total_tokens: 0, tokens_complete: true};
+    res.end(JSON.stringify({
+      binding: 1, shared: false, start_ms: 1, end_ms: 2, totals: zero, models: [], by_binding: [],
+      health: {state: 'ok', cooldowns: {}},
+      quota: {window: {start_ms: 1, reset_ms: 2, source: 'pacific_midnight_estimate'}, pools: {}},
+    }));
+  };
+  const listenPipe = async (socketPath, fn) => {
+    const s = http.createServer(fn);
+    await new Promise(resolve => s.listen(socketPath, resolve));
+    t.after(() => { s.close(); s.closeAllConnections(); });
+  };
+  const b1 = await listen(t, makeBackend('family01', 6));
+  await listenPipe(sock2, makeBackend('family02', 6));
+  await listenPipe(sock3, makeBackend('family03', 5));
+  await listenPipe(sock4, makeBackend('family04', 5, true));
+  await listenPipe(sock5, makeBackend('family05', 5));
+
+  const usagePort = await listen(t, handler(auth, b1, 'chan-01'));
+  const cookiesPort = await listen(t, cookiesHandler(auth, b1, 'chan-01', {windowMs: 60000, maxAttempts: 5}));
+
+  // 管理员仪表盘按编号排序，family04 离线不影响其余 4 组，拥挤数据跨 4 组自动合并
+  currentUser = {id: 1, group: 'default', role: 100, status: 1};
+  const dashRes = await fetch('http://127.0.0.1:' + usagePort + '/family/api/usage', {headers: {Authorization: 'Bearer admin'}});
+  assert.equal(dashRes.status, 200);
+  const dash = await dashRes.json();
+  assert.deepEqual(dash.groups.map(g => g.group), ['family01', 'family02', 'family03', 'family04', 'family05']);
+  assert.equal(dash.groups[3].offline, true);
+  assert.equal(dash.groups[0].capacity, 6);
+  assert.equal(dash.groups[1].capacity, 6);
+  assert.equal(dash.groups[2].capacity, 5);
+  assert.equal(dash.groups[4].capacity, 5);
+  assert.equal(dash.congestion.models['gemini-4-carbon'].overloaded, 4);
+
+  // 成员按组路由到 family03 与 family05；未配组被拒
+  currentUser = {id: 20, group: 'family03', role: 1, status: 1};
+  assert.equal((await fetch('http://127.0.0.1:' + usagePort + '/family/api/usage', {headers: {Authorization: 'Bearer m'}})).status, 200);
+  assert.equal(seen.at(-1).label, 'family03');
+  assert.equal(seen.at(-1).chan, 'chan-03');
+
+  currentUser = {id: 40, group: 'family05', role: 1, status: 1};
+  assert.equal((await fetch('http://127.0.0.1:' + usagePort + '/family/api/usage', {headers: {Authorization: 'Bearer m'}})).status, 200);
+  assert.equal(seen.at(-1).label, 'family05');
+  assert.equal(seen.at(-1).chan, 'chan-05');
+
+  currentUser = {id: 20, group: 'family05', role: 1, status: 1};
+  assert.equal((await fetch('http://127.0.0.1:' + usagePort + '/family/api/usage', {headers: {Authorization: 'Bearer m'}})).status, 403);
+
+  // 三组 cookiesHandler：验证 family03 成员/管理员、拒绝未配置组与超容量槽位
+  const sock3List = `family02=${sock2},family03=${sock3}`;
+  process.env.FAMILY_PANEL_SOCKETS = sock3List;
+  const roster3 = {family01: list(2, 6), family02: list(10, 6), family03: list(20, 5)};
+  fs.writeFileSync(path.join(dir, 'family-roster'), JSON.stringify(roster3));
+  const cUrl = 'http://127.0.0.1:' + cookiesPort + '/family/api/cookies';
+  const cHdr = {'content-type': 'application/json', Authorization: 'Bearer tok'};
+
+  currentUser = {id: 21, group: 'family03', role: 1, status: 1};
+  assert.equal((await fetch(cUrl, {method: 'POST', headers: cHdr, body: JSON.stringify({cookies: 'demo=m3'})})).status, 200);
+  assert.equal(seen.at(-1).label, 'family03');
+  assert.equal(seen.at(-1).chan, 'chan-03');
+
+  currentUser = {id: 1, group: 'default', role: 100, status: 1};
+  assert.equal((await fetch(cUrl, {method: 'POST', headers: cHdr, body: JSON.stringify({group: 'family04', slot: 1, cookies: 'demo=m4'})})).status, 400);
+  assert.equal((await fetch(cUrl, {method: 'POST', headers: cHdr, body: JSON.stringify({group: 'family03', slot: 6, cookies: 'demo=m3'})})).status, 400);
+  assert.equal((await fetch(cUrl, {method: 'POST', headers: cHdr, body: JSON.stringify({group: 'family03', slot: 5, cookies: 'demo=m3'})})).status, 200);
+  assert.equal(seen.at(-1).label, 'family03');
+  assert.equal(seen.at(-1).url, '/api/family/control/5/cookies');
+  assert.equal(seen.at(-1).ctrl, 'ctrl-03');
+
+  // 非法 FAMILY_PANEL_SOCKETS 时 handler 与 cookiesHandler 必须 fail-closed 返回 503
+  for (const bad of ['family02=', '   ', 'family02=/a.sock,family03=/a.sock']) {
+    process.env.FAMILY_PANEL_SOCKETS = bad;
+    assert.equal((await fetch('http://127.0.0.1:' + usagePort + '/family/api/usage', {headers: {Authorization: 'Bearer tok'}})).status, 503);
+    assert.equal((await fetch(cUrl, {method: 'POST', headers: cHdr, body: JSON.stringify({group: 'family02', slot: 1, cookies: 'demo=x'})})).status, 503);
+  }
 });

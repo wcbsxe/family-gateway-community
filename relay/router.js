@@ -1,8 +1,9 @@
 'use strict';
 const http=require('node:http');
 const fs=require('node:fs');
+const path=require('node:path');
 const {Transform}=require('node:stream');
-if(!process.env.FAMILY_PUBLIC_DOMAIN)throw Error('Missing FAMILY_PUBLIC_DOMAIN');
+if(require.main===module&&!process.env.FAMILY_PUBLIC_DOMAIN)throw Error('Missing FAMILY_PUBLIC_DOMAIN');
 const port=Number(process.env.PORT||3000);
 const dest=Number(process.env.DEST||3001);
 const keepAliveMs=(()=>{
@@ -13,9 +14,80 @@ const familyUsageModule=require('./family-usage');
 const familyUsage=familyUsageModule.configure(dest);
 const familyCookies=familyUsageModule.configureCookies(dest);
 const familyPrefs=familyUsageModule.configurePrefs(dest);
+const familyAdmin=require('./family-admin-api').configureAdmin(dest,{getActiveChats:()=>activeChats});
+const maintenance=require('./family-maintenance');
 const device=require('./family-device/index.js');
+let activeChats=0;
 const familyPage=fs.readFileSync(__dirname+'/family.html');
 const familyScript=fs.readFileSync(__dirname+'/family.js');
+const PANEL_CSP="default-src 'none'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'";
+const PANEL_ASSETS={
+  '/family/assets/logo.svg':['logo.svg','image/svg+xml; charset=utf-8'],
+  '/family/assets/styles.css':['styles.css','text/css; charset=utf-8'],
+  '/family/assets/icons.js':['icons.js','text/javascript; charset=utf-8'],
+  '/family/assets/api.js':['api.js','text/javascript; charset=utf-8'],
+  '/family/assets/state.js':['state.js','text/javascript; charset=utf-8'],
+  '/family/assets/charts.js':['charts.js','text/javascript; charset=utf-8'],
+  '/family/assets/components.js':['components.js','text/javascript; charset=utf-8'],
+  '/family/assets/dragon-intro.js':['dragon-intro.js','text/javascript; charset=utf-8'],
+  '/family/assets/workbench.js':['workbench.js','text/javascript; charset=utf-8'],
+  '/family/assets/views-login.js':['views-login.js','text/javascript; charset=utf-8'],
+  '/family/assets/views-tokens.js':['views-tokens.js','text/javascript; charset=utf-8'],
+  '/family/assets/views-models.js':['views-models.js','text/javascript; charset=utf-8'],
+  '/family/assets/views-playground.js':['views-playground.js','text/javascript; charset=utf-8'],
+  '/family/assets/views-logs.js':['views-logs.js','text/javascript; charset=utf-8'],
+  '/family/assets/views-admin.js':['views-admin.js','text/javascript; charset=utf-8'],
+  '/family/assets/views-member.js':['views-member.js','text/javascript; charset=utf-8'],
+  '/family/assets/qr.js':['qr.js','text/javascript; charset=utf-8'],
+  '/family/assets/views-karing.js':['views-karing.js','text/javascript; charset=utf-8'],
+  '/family/assets/app.js':['app.js','text/javascript; charset=utf-8'],
+};
+const UNIFIED_PORTAL_EXACT=new Set([
+  '/','/sign-in','/sign-in/','/family','/family/',
+  '/dashboard','/dashboard/','/keys','/keys/',
+  '/models','/models/','/playground','/playground/',
+  '/usage-logs','/usage-logs/',
+  '/login','/login/','/console','/console/',
+]);
+function uiModePreference(req){
+  const url=typeof req?.url==='string'?req.url:'';
+  const qIdx=url.indexOf('?');
+  if(qIdx>=0){
+    const params=new URLSearchParams(url.slice(qIdx+1));
+    const ui=params.get('ui');
+    if(ui==='native')return 'native';
+    if(ui==='wd')return 'wd';
+  }
+  const cookie=req?.headers?.cookie||'';
+  if(/(?:^|;\s*)wd_ui=native(?:;|$)/.test(cookie))return 'native';
+  return 'auto';
+}
+function isUnifiedPortalNav(req,original){
+  if(!req||!['GET','HEAD'].includes(req.method))return false;
+  const pathname=typeof original==='string'?original:(req.url||'').split('?',1)[0];
+  if(pathname==='/family'||pathname==='/family/')return true;
+  const matched=UNIFIED_PORTAL_EXACT.has(pathname)||pathname.startsWith('/console/');
+  if(!matched)return false;
+  if(req.headers?.authorization)return false;
+  const mode=uiModePreference(req);
+  if(mode==='native')return false;
+  const secMode=req.headers?.['sec-fetch-mode'];
+  const accept=req.headers?.accept||'';
+  return secMode==='navigate'||/text\/html/i.test(accept);
+}
+const panelAssetCache=new Map();
+function loadPanelAsset(filename){
+  const cached=panelAssetCache.get(filename);
+  if(cached)return cached;
+  try{
+    const buf=fs.readFileSync(path.join(__dirname,'panel',filename));
+    panelAssetCache.set(filename,buf);
+    return buf;
+  }catch{
+    return null;
+  }
+}
+for(const [filename] of Object.values(PANEL_ASSETS))loadPanelAsset(filename);
 function sseNoticeChunk(code,message,model='gateway'){
   const tag=Number.isInteger(code)&&code>=400?' '+code:'';
   const detail=typeof message==='string'&&message.trim()?message.trim().slice(0,512):'请求未完成，请稍后重试。';
@@ -205,22 +277,80 @@ function apiError(res,status,message){
 
 const server=http.createServer((req,res)=>{
   const original=req.url.split('?',1)[0];
+  if(original==='/family/api/status'){
+    if(!['GET','HEAD'].includes(req.method)){res.writeHead(405,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'private, no-store'});return res.end(JSON.stringify({error:'只支持 GET'}))}
+    if(req.headers['sec-fetch-site']&&!['same-origin','none'].includes(req.headers['sec-fetch-site'])){
+      res.writeHead(403,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'private, no-store'});
+      return res.end(JSON.stringify({error:'请从本站访问'}));
+    }
+    const statusBody=JSON.stringify(maintenance.readMaintenance({activeChats}));
+    res.writeHead(200,{'Content-Type':'application/json; charset=utf-8',
+      'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff',
+      'Cross-Origin-Resource-Policy':'same-origin'});
+    return res.end(req.method==='HEAD'?undefined:statusBody);
+  }
   if(original==='/family/api/usage')return familyUsage(req,res);
   if(original==='/family/api/cookies')return familyCookies(req,res);
   if(original==='/family/api/prefs')return familyPrefs(req,res);
+  if(original.startsWith('/family/api/admin/'))return familyAdmin(req,res);
   if(original==='/family/api/device')return device.handle(req,res,dest,Number(process.env.FAMILY_USAGE_PORT));
-  if(['/family','/family/','/family/family.js'].includes(original)){
+  if(Object.prototype.hasOwnProperty.call(PANEL_ASSETS,original)){
     if(!['GET','HEAD'].includes(req.method)){res.writeHead(405);return res.end()}
-    const js=original.endsWith('.js');
-    res.writeHead(200,{'Content-Type':(js?'text/javascript':'text/html')+'; charset=utf-8',
+    const [filename,contentType]=PANEL_ASSETS[original];
+    const asset=loadPanelAsset(filename);
+    if(!asset){res.writeHead(404);return res.end()}
+    res.writeHead(200,{'Content-Type':contentType,
       'Cache-Control':'private, no-store, no-transform','X-Content-Type-Options':'nosniff',
       'Referrer-Policy':'no-referrer','Cross-Origin-Resource-Policy':'same-origin',
-      'Content-Security-Policy':"default-src 'none'; connect-src 'self'; script-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"});
-    return res.end(js?familyScript:familyPage);
+      'Content-Security-Policy':PANEL_CSP});
+    return res.end(req.method==='HEAD'?undefined:asset);
+  }
+  if(original==='/family/family.js'||original==='/family'||original==='/family/'){
+    if(!['GET','HEAD'].includes(req.method)){res.writeHead(405);return res.end()}
+    const js=original.endsWith('.js');
+    const hdrs={'Content-Type':(js?'text/javascript':'text/html')+'; charset=utf-8',
+      'Cache-Control':'private, no-store, no-transform','X-Content-Type-Options':'nosniff',
+      'Referrer-Policy':'no-referrer','Cross-Origin-Resource-Policy':'same-origin',
+      'Content-Security-Policy':PANEL_CSP};
+    if(!js&&uiModePreference(req)==='wd'){
+      hdrs['Set-Cookie']='wd_ui=; Path=/; Max-Age=0; SameSite=Lax';
+    }
+    res.writeHead(200,hdrs);
+    return res.end(req.method==='HEAD'?undefined:(js?familyScript:familyPage));
+  }
+  if(isUnifiedPortalNav(req,original)){
+    const hdrs={'Content-Type':'text/html; charset=utf-8',
+      'Cache-Control':'private, no-store, no-transform','X-Content-Type-Options':'nosniff',
+      'Referrer-Policy':'no-referrer','Cross-Origin-Resource-Policy':'same-origin',
+      'Content-Security-Policy':PANEL_CSP};
+    if(uiModePreference(req)==='wd'){
+      hdrs['Set-Cookie']='wd_ui=; Path=/; Max-Age=0; SameSite=Lax';
+    }
+    res.writeHead(200,hdrs);
+    return res.end(req.method==='HEAD'?undefined:familyPage);
   }
   const path=apiPath(req,original);
   if(/^\/diagnostics(?:\/|$)/.test(path)){res.writeHead(404);res.end();return;}
   const chat=path==='/v1/chat/completions'&&req.method==='POST';
+  const isModelGen=chat||(req.method==='POST'&&/^\/(?:v1\/(?:completions|responses)|v1beta\/models\/)/i.test(path));
+  if(isModelGen){
+    const maint=maintenance.readMaintenance({activeChats});
+    if(maint.active){
+      res.writeHead(503,{'Content-Type':'application/json; charset=utf-8',
+        'Cache-Control':'no-store','Retry-After':'15',
+        'X-Content-Type-Options':'nosniff'});
+      return res.end(JSON.stringify(maintenance.maintenanceErrorPayload(maint)));
+    }
+    activeChats+=1;
+    let released=false;
+    const release=()=>{
+      if(released)return;
+      released=true;
+      if(activeChats>0)activeChats-=1;
+    };
+    res.once('finish',release);
+    res.once('close',release);
+  }
   const begin=Date.now(),stats={bytes:0};
   const opts=options(req);
   opts.path=path+req.url.slice(original.length);
@@ -313,4 +443,7 @@ server.timeout=0;
 server.requestTimeout=600000;
 server.headersTimeout=60000;
 server.keepAliveTimeout=65000;
-server.listen(port,'127.0.0.1');
+if(require.main===module){
+  server.listen(port,'127.0.0.1');
+}
+module.exports={PANEL_ASSETS,PANEL_CSP,UNIFIED_PORTAL_EXACT,uiModePreference,isUnifiedPortalNav,apiPath};

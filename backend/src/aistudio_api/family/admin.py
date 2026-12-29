@@ -8,6 +8,7 @@ from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 
+from .audit import record_audit
 from .congestion import congestion_snapshot
 from .prefs import get_group_prefs, get_member_prefs, member_prefs_summary
 from .profile import member_names
@@ -116,11 +117,53 @@ def snapshot(path: Path, rows, accounts, daily):
     }
 
 
-async def change(family, slot, cmd, timeout=120):
+async def change(family, slot, cmd, timeout=120, *, actor="local"):
     b = family.bindings
     if cmd.shared and not b.allow_shared:
         raise ValueError("正式环境仅允许独占绑定")
+    if type(slot) is not int or not 1 <= slot <= b.capacity:
+        raise ValueError("槽位编号无效")
     row = next((r for r in lines(b) if r["slot"] == slot), None)
+
+    def check_account(*, exclude_slot=None):
+        if not cmd.account or not ready(
+            family.service, family.service.get_account(cmd.account)
+        ):
+            raise ValueError("目标账号未启用或缺少凭据")
+        for other in lines(b):
+            if (
+                other["slot"] != exclude_slot
+                and other["account"] == cmd.account
+                and not (other["shared"] and cmd.shared)
+            ):
+                raise ValueError("目标账号存在独享冲突")
+
+    if cmd.action == "initial_bind":
+        if row is not None:
+            raise ValueError("该槽位已绑定，请使用换绑")
+        min_member = 0 if b.allow_shared else 1
+        if type(cmd.member) is not int or not (min_member < cmd.member < 2**63):
+            raise ValueError("成员编号无效")
+        if b.db.execute(
+            "SELECT 1 FROM bindings WHERE ended_ns IS NULL AND member=?",
+            (cmd.member,),
+        ).fetchone():
+            raise ValueError("目标成员已绑定其他槽位")
+        check_account()
+        b.pause(slot, True)
+        b.bind(slot, cmd.member, cmd.account, shared=cmd.shared)
+        if cmd.paused is False:
+            b.pause(slot, False)
+        record_audit(
+            b.db,
+            actor=actor,
+            action="initial_bind",
+            target_type="slot",
+            target_id=f"slot:{slot}",
+            detail={"slot": slot, "shared": cmd.shared, "paused": cmd.paused},
+        )
+        return
+
     if (
         not row
         or row["version"] != cmd.version
@@ -128,26 +171,36 @@ async def change(family, slot, cmd, timeout=120):
         or row["paused"] != cmd.paused
     ):
         raise ValueError("线路状态已变化，请刷新")
+
+    if cmd.action == "unbind":
+        if not row["paused"] or b.active[slot]:
+            raise ValueError("请先暂停线路并等待在途请求完成后再解绑")
+        b.unbind(slot)
+        record_audit(
+            b.db,
+            actor=actor,
+            action="unbind",
+            target_type="slot",
+            target_id=f"slot:{slot}",
+            detail={"slot": slot, "version": cmd.version},
+        )
+        return
+
     if cmd.action != "bind":
         if row["paused"] == (cmd.action == "pause"):
             raise ValueError("线路状态已变化，请刷新")
         b.pause(slot, cmd.action == "pause")
+        record_audit(
+            b.db,
+            actor=actor,
+            action=cmd.action,
+            target_type="slot",
+            target_id=f"slot:{slot}",
+            detail={"slot": slot, "version": cmd.version, "paused": cmd.action == "pause"},
+        )
         return
 
-    def check():
-        if not cmd.account or not ready(
-            family.service, family.service.get_account(cmd.account)
-        ):
-            raise ValueError("目标账号未启用或缺少凭据")
-        for other in lines(b):
-            if (
-                other["slot"] != slot
-                and other["account"] == cmd.account
-                and not (other["shared"] and cmd.shared)
-            ):
-                raise ValueError("目标账号存在独享冲突")
-
-    check()
+    check_account(exclude_slot=slot)
     if (row["account"], row["shared"]) == (cmd.account, cmd.shared):
         raise ValueError("绑定未变化")
     b.draining[slot] = asyncio.Event()
@@ -155,8 +208,16 @@ async def change(family, slot, cmd, timeout=120):
         async with asyncio.timeout(timeout):
             if b.active[slot]:
                 await b.draining[slot].wait()
-        check()
+        check_account(exclude_slot=slot)
         b.bind(slot, row["member"], cmd.account, shared=cmd.shared)
+        record_audit(
+            b.db,
+            actor=actor,
+            action="bind",
+            target_type="slot",
+            target_id=f"slot:{slot}",
+            detail={"slot": slot, "prev_version": cmd.version, "shared": cmd.shared},
+        )
     finally:
         # Temporary drain never changes the original persistent pause state.
         del b.draining[slot]

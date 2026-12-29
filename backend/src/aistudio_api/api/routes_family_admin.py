@@ -18,11 +18,12 @@ router = APIRouter(prefix="/api/family-admin", include_in_schema=False)
 
 class Change(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    action: Literal["bind", "pause", "resume"]
-    version: int
+    action: Literal["bind", "pause", "resume", "initial_bind", "unbind"]
+    version: int = 0
     paused: bool
     account: str = ""
     shared: bool = False
+    member: int = 0
 
 
 def local(request: Request, response: Response):

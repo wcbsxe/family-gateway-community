@@ -1,8 +1,16 @@
 'use strict';
 const fs=require('node:fs');
+const http=require('node:http');
 const crypto=require('node:crypto');
-const {FamilyError,identity,readLocal}=require('../family-auth');
-const {GROUPS,groupCapacity}=require('../family-roster');
+const {FamilyError,identity}=require('../family-auth');
+const {
+  activeGroups,
+  groupCapacity,
+  isMultiGroup,
+  readCredential,
+  resolveGroupRoute,
+  loadRoster,
+}=require('../family-roster');
 const web=require('@simplewebauthn/server');
 const rp=process.env.FAMILY_PUBLIC_DOMAIN || '';
 const origin='https://'+rp;
@@ -12,9 +20,39 @@ const testing=profile==='testing';
 if(rp && (rp.length>253 || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(rp)))
   throw Error('Invalid FAMILY_PUBLIC_DOMAIN');
 const pending=new Map();
+const MAX_PENDING_IMPORTS=4;
+const MAX_BODY_BYTES=65536;
+const MAX_IMPORT_BODY_BYTES=264*1024;
+const MAX_COOKIES_CHARS=256*1024;
+const MAX_NOTES_CHARS=200;
+const VALID_TIERS=['','Free','Pro','Ultra','Ultra_20X'];
+const ACCOUNT_ACTIONS=['account_toggle','account_tier','account_notes','account_clear_cooldown','account_rotate','account_delete'];
+const SLOT_ACTIONS=['pause','resume','bind','unbind','initial_bind'];
+const SECRET_KEY_RE=/cookie|secret|password|token|key/i;
 const hash=value=>crypto.createHash('sha256').update(value).digest('hex');
 function requireOk(ok,message='验证失败，请重新发起操作'){
   if(!ok)throw new FamilyError(403,message);
+}
+function sanitizeText(value,maxLen){
+  if(typeof value!=='string')return '';
+  return value.replace(/[\x00-\x1f\x7f]/g,'').trim().slice(0,maxLen);
+}
+function sanitizeResult(value,depth=0){
+  if(depth>6)return undefined;
+  if(value===null||value===undefined)return undefined;
+  if(typeof value==='boolean'||typeof value==='number')return Number.isFinite(value)?value:undefined;
+  if(typeof value==='string')return value.slice(0,512);
+  if(Array.isArray(value))return value.slice(0,100).map(item=>sanitizeResult(item,depth+1)).filter(v=>v!==undefined);
+  if(typeof value==='object'){
+    const out={};
+    for(const [k,v] of Object.entries(value)){
+      if(k!=='cookie_count'&&SECRET_KEY_RE.test(k))continue;
+      const cleaned=sanitizeResult(v,depth+1);
+      if(cleaned!==undefined)out[k]=cleaned;
+    }
+    return out;
+  }
+  return undefined;
 }
 function file(name){
   if(!process.env.STATE_DIRECTORY)throw new Error('no device storage');
@@ -29,17 +67,66 @@ function save(key){
   fs.writeFileSync(tmp,JSON.stringify(key),{mode:0o600,flag:'wx'});
   fs.renameSync(tmp,file('device.json'));
 }
+// Loopback control transport: like family-auth.readLocal, plus JSON error parsing for 504.
+function readControl(port,path,headers,signal,payload){
+  return new Promise((resolve,reject)=>{
+    const endpoint=typeof port==='string'?{socketPath:port}:{host:'127.0.0.1',port};
+    const req=http.request({...endpoint,path,headers,signal,method:payload?'POST':'GET'},res=>{
+      res.on('error',reject);
+      const isJson=/^application\/json\b/i.test(res.headers['content-type']||'');
+      const readErr=((res.statusCode>=400&&res.statusCode<500)||res.statusCode===504)&&isJson;
+      if((res.statusCode!==200||!isJson)&&!readErr){
+        res.destroy();
+        return resolve({status:res.statusCode});
+      }
+      const limit=readErr?4096:1024*1024;
+      const parts=[];let bytes=0;let overflow=false;
+      res.on('data',part=>{
+        bytes+=part.length;
+        if(bytes>limit){
+          if(readErr){overflow=true;return res.destroy()}
+          return res.destroy(new Error('response too large'));
+        }
+        parts.push(part);
+      });
+      res.on('end',()=>{
+        try{resolve({status:res.statusCode,body:JSON.parse(Buffer.concat(parts).toString('utf8'))})}
+        catch(err){if(readErr)return resolve({status:res.statusCode});reject(err)}
+      });
+      if(readErr)res.on('close',()=>{if(overflow)resolve({status:res.statusCode})});
+    });
+    req.on('error',reject);
+    req.end(payload);
+  });
+}
 function bridge(port,signal,op,group){
-  const second=group==='family02';
-  if(second)port=process.env.FAMILY_PANEL_SOCKET;
-  const key=fs.readFileSync(process.env.CREDENTIALS_DIRECTORY+'/family-control'+(second?'-02':''),'utf8').trim();
+  const route=resolveGroupRoute(group,port);
+  const key=readCredential(route.controlCredential);
   const path='/api/family/control';
   const headers={'x-family-control':key,'content-type':'application/json'};
-  if(!op)return readLocal(port,path,headers,signal);
+  if(!op)return readControl(route.endpoint,path,headers,signal);
+  if(op.action==='account_import'){
+    const payload={cookies:op.cookies,notes:op.notes||'',auth_user:op.auth_user||'0'};
+    if(op.tier)payload.tier=op.tier;
+    return readControl(route.endpoint,path+'/accounts/import',headers,signal,JSON.stringify(payload));
+  }
+  if(ACCOUNT_ACTIONS.includes(op.action)){
+    let payload;
+    switch(op.action){
+      case 'account_toggle':payload={action:'toggle',enabled:op.enabled,force:!!op.force};break;
+      case 'account_tier':payload={action:'tier',tier:op.tier,auto:op.auto};break;
+      case 'account_notes':payload={action:'notes',notes:op.notes};break;
+      case 'account_clear_cooldown':payload={action:'clear_cooldown',clear_expired:op.clear_expired};break;
+      case 'account_rotate':payload={action:'rotate'};break;
+      case 'account_delete':payload={action:'delete'};break;
+    }
+    return readControl(route.endpoint,path+'/accounts/'+op.account+'/action',headers,signal,JSON.stringify(payload));
+  }
   const {slot,group:target,...body}=op;
-  return readLocal(port,path+'/'+slot,headers,signal,JSON.stringify(body));
+  return readControl(route.endpoint,path+'/'+slot,headers,signal,JSON.stringify(body));
 }
 const ACTIVE_MODELS=['gemini-helium','gemini-4-carbon','gemini-4-neon','gemini-4-hydrogen','gemini-3.8-flash'];
+const PRODUCTION_CAPACITIES=[5,6,7,8];
 const RETRY_MODES=['off','safe','aggressive'];
 const INJECT_POSITIONS=['user_tail','system_suffix','system_prefix'];
 function groupPrefs(raw){
@@ -87,37 +174,102 @@ function congestion(raw){
   return {window_min,models};
 }
 function expectedCapacity(group,rosterData){
-  if(process.env.FAMILY_PANEL_SOCKET){
-    requireOk(GROUPS.includes(group),'未识别的家庭组');
+  if(isMultiGroup()){
+    const groups=activeGroups();
+    requireOk(groups.includes(group),'未识别的家庭组');
     try{return groupCapacity(group,rosterData)}
     catch{throw new FamilyError(403,'前后端家庭组配置不一致')}
   }
   if(testing)return 10;
   const raw=process.env.FAMILY_CAPACITY ?? '5';
-  requireOk(raw==='5'||raw==='6','前后端家庭组配置不一致');
+  requireOk(PRODUCTION_CAPACITIES.map(String).includes(raw),'前后端家庭组配置不一致');
   return Number(raw);
+}
+function safeModels(raw){
+  if(!Array.isArray(raw))return [...ACTIVE_MODELS];
+  const filtered=raw.filter(m=>typeof m==='string'&&/^[a-zA-Z0-9._-]{1,120}$/.test(m)).slice(0,32);
+  return filtered.length?filtered:[...ACTIVE_MODELS];
 }
 async function overview(port,signal,group,expected){
   const cap=expected===undefined?expectedCapacity(group):expected;
-  requireOk(cap===(testing?10:5)||(!testing&&cap===6),'前后端家庭组配置不一致');
+  requireOk(testing ? cap===10 : PRODUCTION_CAPACITIES.includes(cap),'前后端家庭组配置不一致');
   const {status,body}=await bridge(port,signal,null,group);
   if(status!==200)throw new Error('offline');
   requireOk(body.allow_shared===testing && body.capacity===cap,'前后端家庭组配置不一致');
+  const viewProfile=body.profile==='testing'||body.profile==='production'?body.profile:profile;
   return {admin:true,allow_shared:testing,capacity:body.capacity,paired:!!read('device.json'),
+    profile:viewProfile,
+    active_models:safeModels(body.active_models),
     congestion:congestion(body.congestion),
     group_prefs:groupPrefs(body.group_prefs),
-    accounts:body.accounts.map(({id,tier,ready,enabled,health:raw})=>({id,tier,ready,enabled,health:health(raw)})),
+    accounts:body.accounts.map(({id,tier,ready,enabled,health:raw,email_masked,notes,last_used,auth_user})=>({
+      id,tier,ready,enabled,health:health(raw),
+      email_masked:sanitizeText(email_masked,120),
+      notes:sanitizeText(notes,MAX_NOTES_CHARS),
+      last_used:sanitizeText(last_used,64),
+      auth_user:sanitizeText(auth_user,8),
+    })),
     lines:body.lines.map(({slot,name,version,account,shared,paused,active,draining,quota,prefs})=>
       ({slot,name,version,account,shared,paused,active,draining,quota,prefs:memberPrefsSummary(prefs)}))};
 }
 function command(op){
+  requireOk(op&&typeof op==='object'&&!Array.isArray(op));
   const group=op.group;
-  requireOk(process.env.FAMILY_PANEL_SOCKET?GROUPS.includes(group):group===undefined);
-  const cap=expectedCapacity(group);
-  const {slot,version,paused,action,account='',shared=false}=op;
-  requireOk(Number.isInteger(slot)&&slot>=1&&slot<=cap&&(testing||!shared)&&Number.isSafeInteger(version)&&version>0&&
-    typeof paused==='boolean'&&typeof shared==='boolean'&&['pause','resume','bind'].includes(action)&&
-    typeof account==='string'&&(action==='bind'?/^[0-9a-f]{16}$/.test(account):account===''&&!shared));
+  const groups=activeGroups();
+  const multi=Boolean(groups);
+  requireOk(multi?groups.includes(group):group===undefined);
+  const rosterData=multi?(()=>{try{return loadRoster()}catch{throw new FamilyError(403,'前后端家庭组配置不一致')}})():null;
+  const cap=expectedCapacity(group,rosterData??undefined);
+  const {action}=op;
+  if(action==='account_import'){
+    const {cookies,notes='',tier='',auth_user='0'}=op;
+    requireOk(typeof cookies==='string'&&cookies.trim().length>0&&cookies.length<=MAX_COOKIES_CHARS,
+      '请提供有效的 Cookies 内容（不超过 256KB）');
+    requireOk(typeof notes==='string'&&notes.length<=MAX_NOTES_CHARS&&!notes.includes('\0'),'备注格式无效');
+    requireOk(typeof tier==='string'&&VALID_TIERS.includes(tier),'套餐等级无效');
+    requireOk(typeof auth_user==='string'&&/^[0-9]{1,3}$/.test(auth_user),'auth_user 格式无效');
+    return {group,action,cookies,notes,tier,auth_user};
+  }
+  if(ACCOUNT_ACTIONS.includes(action)){
+    const {account}=op;
+    requireOk(typeof account==='string'&&/^[0-9a-f]{16}$/.test(account),'账号标识无效');
+    if(action==='account_toggle'){
+      requireOk(typeof op.enabled==='boolean'&&(op.force===undefined||typeof op.force==='boolean'));
+      return {group,action,account,enabled:op.enabled,force:!!op.force};
+    }
+    if(action==='account_tier'){
+      requireOk(typeof op.tier==='string'&&VALID_TIERS.includes(op.tier)&&typeof op.auto==='boolean');
+      return {group,action,account,tier:op.tier,auto:op.auto};
+    }
+    if(action==='account_notes'){
+      requireOk(typeof op.notes==='string'&&op.notes.length<=MAX_NOTES_CHARS&&!op.notes.includes('\0'));
+      return {group,action,account,notes:op.notes};
+    }
+    if(action==='account_clear_cooldown'){
+      requireOk(typeof op.clear_expired==='boolean');
+      return {group,action,account,clear_expired:op.clear_expired};
+    }
+    return {group,action,account};
+  }
+  const {slot,version,paused,account='',shared=false}=op;
+  requireOk(SLOT_ACTIONS.includes(action)&&Number.isInteger(slot)&&slot>=1&&slot<=cap&&
+    (testing||!shared)&&typeof paused==='boolean'&&typeof shared==='boolean'&&typeof account==='string');
+  if(action==='unbind'){
+    requireOk(Number.isSafeInteger(version)&&version>0&&paused===true&&account===''&&shared===false,
+      '解绑前必须先暂停线路');
+    return {group,slot,version,paused:true,action:'unbind',account:'',shared:false};
+  }
+  if(action==='initial_bind'){
+    const {member}=op;
+    requireOk(Number.isSafeInteger(version)&&version>=0&&/^[0-9a-f]{16}$/.test(account)&&
+      Number.isSafeInteger(member)&&(testing?member>0:member>1),'首次绑定参数无效');
+    if(multi){
+      requireOk(rosterData[group][slot-1]?.id===member,'槽位与家庭组成员名单不一致');
+    }
+    return {group,slot,version,paused,action:'initial_bind',account,shared,member};
+  }
+  requireOk(Number.isSafeInteger(version)&&version>0&&
+    (action==='bind'?/^[0-9a-f]{16}$/.test(account):account===''&&!shared));
   return {group,slot,version,paused,action,account,shared};
 }
 function single(info){
@@ -139,7 +291,15 @@ async function begin(body,session){
       timeout:80000,authenticatorSelection:{userVerification:'required',residentKey:'discouraged'}});
   }else{
     requireOk(key,'请先使用 SSH 配对设备');
-    record.op=command(body.operation);
+    const op=command(body.operation);
+    if(op.action==='account_import'){
+      let importCount=0;
+      for(const p of pending.values())if(p.op?.action==='account_import')importCount++;
+      if(importCount>=MAX_PENDING_IMPORTS){
+        throw new FamilyError(429,'待确认的账号导入操作过多，请先完成或等待过期');
+      }
+    }
+    record.op=op;
     record.key=key.id;
     options=await web.generateAuthenticationOptions({rpID:rp,timeout:80000,userVerification:'required',
       allowCredentials:[{id:key.id}]});
@@ -162,6 +322,7 @@ async function finish(body,session,port){
     const {id,publicKey,counter}=result.registrationInfo.credential;
     fs.unlinkSync(file('permit.json'));
     save({id,publicKey:Buffer.from(publicKey).toString('base64url'),counter});
+    return {success:true};
   }else{
     const key=read('device.json');
     requireOk(key&&key.id===p.key&&key.id===body.response?.id);
@@ -173,10 +334,24 @@ async function finish(body,session,port){
     requireOk(current?.id===key.id&&current.counter===key.counter&&p.expires>Date.now());
     save({...key,counter:result.authenticationInfo.newCounter});
     // Only the server-side operation stored at challenge issuance can be executed.
-    const r=await bridge(port,AbortSignal.timeout(135000),p.op,p.op.group);
-    if(r.status!==200)throw new FamilyError(409,'未确认更改。请刷新检查线路、等待超时或账号占用情况。');
+    let r;
+    try{
+      r=await bridge(port,AbortSignal.timeout(135000),p.op,p.op.group);
+    }finally{
+      if(p.op?.action==='account_import')p.op.cookies='';
+    }
+    if(r.status!==200){
+      if([400,403,409,504].includes(r.status)&&typeof r.body?.detail==='string'&&r.body.detail.trim()){
+        throw new FamilyError(r.status,r.body.detail.trim().slice(0,200));
+      }
+      throw new FamilyError(409,'未确认更改。请刷新检查线路、等待超时或账号占用情况。');
+    }
+    if(r.body&&typeof r.body==='object'){
+      const cleaned=sanitizeResult(r.body);
+      if(cleaned!==undefined)return {success:true,result:cleaned};
+    }
+    return {success:true};
   }
-  return {success:true};
 }
 async function handle(req,res,authPort,port){
   const send=(s,b)=>{
@@ -189,8 +364,11 @@ async function handle(req,res,authPort,port){
     requireOk(user.admin);
     const session=hash(req.headers.authorization);
     let bytes=0;const chunks=[];
-    for await(const chunk of req){bytes+=chunk.length;requireOk(bytes<=65536);chunks.push(chunk)}
+    for await(const chunk of req){bytes+=chunk.length;requireOk(bytes<=MAX_IMPORT_BODY_BYTES);chunks.push(chunk)}
     const body=JSON.parse(Buffer.concat(chunks).toString());
+    if(bytes>MAX_BODY_BYTES){
+      requireOk(body&&typeof body==='object'&&body.type==='sign'&&body.operation?.action==='account_import');
+    }
     requireOk(['pair','sign','finish'].includes(body.type));
     const result=body.type==='finish'?await finish(body,session,port):await begin(body,session);
     send(200,result);
@@ -199,4 +377,4 @@ async function handle(req,res,authPort,port){
     send(403,{error:'验证未完成，请刷新后检查状态'});
   }
 }
-module.exports={handle,overview,health,congestion,groupPrefs,memberPrefsSummary};
+module.exports={handle,overview,health,congestion,groupPrefs,memberPrefsSummary,sanitizeText,sanitizeResult,ACTIVE_MODELS};

@@ -138,11 +138,85 @@ def open_database(path: Path) -> sqlite3.Connection:
             inject_skip_non_stream INTEGER NOT NULL DEFAULT 1 CHECK(inject_skip_non_stream IN (0,1)),
             updated_ns INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS admin_audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_ns INTEGER NOT NULL,
+            actor TEXT NOT NULL,
+            action TEXT NOT NULL,
+            target_type TEXT NOT NULL,
+            target_id TEXT NOT NULL DEFAULT '',
+            detail_json TEXT NOT NULL DEFAULT '{{}}',
+            outcome TEXT NOT NULL DEFAULT 'ok' CHECK(outcome IN ('ok','error'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_audit_time ON admin_audit_log(created_ns DESC);
+        CREATE TABLE IF NOT EXISTS member_profiles (
+            member_id INTEGER PRIMARY KEY,
+            slot INTEGER,
+            display_name TEXT NOT NULL DEFAULT '',
+            contact TEXT NOT NULL DEFAULT '',
+            client_app TEXT NOT NULL DEFAULT '',
+            tier_label TEXT NOT NULL DEFAULT '正式成员',
+            status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','paused','pending','retired')),
+            joined_at TEXT NOT NULL DEFAULT '',
+            renewal_date TEXT NOT NULL DEFAULT '',
+            quota_note TEXT NOT NULL DEFAULT '',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            notes TEXT NOT NULL DEFAULT '',
+            updated_ns INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS infra_nodes (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            category TEXT NOT NULL CHECK(category IN ('entry','gateway','backend','egress','relay','proxy','client','other')),
+            role TEXT NOT NULL DEFAULT '',
+            ssh_alias TEXT NOT NULL DEFAULT '',
+            provider TEXT NOT NULL DEFAULT '',
+            provider_url TEXT NOT NULL DEFAULT '',
+            region TEXT NOT NULL DEFAULT '',
+            endpoint_label TEXT NOT NULL DEFAULT '',
+            spec_cpu TEXT NOT NULL DEFAULT '',
+            spec_ram TEXT NOT NULL DEFAULT '',
+            spec_disk TEXT NOT NULL DEFAULT '',
+            bandwidth_limit_gb REAL,
+            bandwidth_used_gb REAL,
+            billing_cycle TEXT NOT NULL DEFAULT 'monthly' CHECK(billing_cycle IN ('monthly','quarterly','yearly','payg','free')),
+            cost_label TEXT NOT NULL DEFAULT '',
+            expire_date TEXT NOT NULL DEFAULT '',
+            services_json TEXT NOT NULL DEFAULT '[]',
+            group_scope TEXT NOT NULL DEFAULT 'shared' CHECK(group_scope IN ('shared','backup') OR (group_scope GLOB 'family[0-9][0-9]' AND group_scope != 'family00')),
+            status TEXT NOT NULL DEFAULT 'online' CHECK(status IN ('online','degraded','offline','standby','maintenance')),
+            pos_x REAL NOT NULL DEFAULT 100,
+            pos_y REAL NOT NULL DEFAULT 100,
+            metrics_json TEXT NOT NULL DEFAULT '{{}}',
+            notes TEXT NOT NULL DEFAULT '',
+            updated_ns INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS infra_links (
+            id TEXT PRIMARY KEY,
+            source_id TEXT NOT NULL REFERENCES infra_nodes(id) ON DELETE CASCADE,
+            target_id TEXT NOT NULL REFERENCES infra_nodes(id) ON DELETE CASCADE,
+            label TEXT NOT NULL DEFAULT '',
+            protocol TEXT NOT NULL DEFAULT 'https' CHECK(protocol IN ('https','http','tcp','wireguard','unix_socket','tunnel','other')),
+            status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','standby','degraded','down')),
+            animated INTEGER NOT NULL DEFAULT 1 CHECK(animated IN (0,1)),
+            notes TEXT NOT NULL DEFAULT '',
+            updated_ns INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS infra_health_meta (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            checked_at TEXT NOT NULL DEFAULT '',
+            public_json TEXT NOT NULL DEFAULT '[]',
+            updated_ns INTEGER NOT NULL DEFAULT 0
+        );
         CREATE INDEX IF NOT EXISTS by_request_time ON requests(started_ns);
         CREATE VIEW IF NOT EXISTS usage_by_attempt AS
             SELECT r.node,b.member,b.slot,b.account,r.binding,r.model,r.streaming,r.complete,a.*
             FROM attempts a JOIN requests r ON a.request_id=r.id JOIN bindings b ON r.binding=b.version;
         """)
+        # Idempotent additive migration for existing DBs created before provider_url.
+        node_cols = {row[1] for row in db.execute("PRAGMA table_info(infra_nodes)")}
+        if "provider_url" not in node_cols:
+            db.execute("ALTER TABLE infra_nodes ADD COLUMN provider_url TEXT NOT NULL DEFAULT ''")
         db.executemany("INSERT OR IGNORE INTO slots(id) VALUES(?)", [(i,) for i in range(1, size + 1)])
         if not lab:
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS exclusive_account "
