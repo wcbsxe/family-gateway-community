@@ -524,7 +524,7 @@ test('成员偏好竞态保护：GET 失败显示重读、迟到 GET 不覆盖 P
   assert.equal(byId.get('prefAutoContinueEnabled').checked, false);
   assert.match(byId.get('prefFirstRedrawHint').textContent, /管理员当前已关闭本组慢节点首包重抽总开关/);
   assert.equal(byId.get('prefFirstRedrawHint').className, 'warn-text');
-  assert.match(byId.get('prefAutoContinueHint').textContent, /默认开启/);
+  assert.match(byId.get('prefAutoContinueHint').textContent, /默认关闭/);
   byId.get('prefFirstRedrawEnabled').checked = true;
   byId.get('prefAutoContinueEnabled').checked = false;
   member.onPrefsEdit();
@@ -533,7 +533,7 @@ test('成员偏好竞态保护：GET 失败显示重读、迟到 GET 不覆盖 P
   assert.equal(postedBodies.at(-1).auto_continue_enabled, false);
   member.resetMemberPrefs();
   assert.equal(byId.get('prefFirstRedrawEnabled').checked, true);
-  assert.equal(byId.get('prefAutoContinueEnabled').checked, true);
+  assert.equal(byId.get('prefAutoContinueEnabled').checked, false);
 
   // 6) Dynamic multi-group labels & 0992c56 groupName edge cases
   const comp = await loadEsm('panel/components.js');

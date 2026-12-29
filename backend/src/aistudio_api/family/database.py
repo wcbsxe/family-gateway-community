@@ -139,7 +139,7 @@ def open_database(path: Path) -> sqlite3.Connection:
             inject_text TEXT NOT NULL DEFAULT '',
             inject_skip_non_stream INTEGER NOT NULL DEFAULT 1 CHECK(inject_skip_non_stream IN (0,1)),
             first_token_redraw_enabled INTEGER NOT NULL DEFAULT 1 CHECK(first_token_redraw_enabled IN (0,1)),
-            auto_continue_enabled INTEGER NOT NULL DEFAULT 1 CHECK(auto_continue_enabled IN (0,1)),
+            auto_continue_enabled INTEGER NOT NULL DEFAULT 0 CHECK(auto_continue_enabled IN (0,1)),
             updated_ns INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS admin_audit_log (
@@ -230,9 +230,10 @@ def open_database(path: Path) -> sqlite3.Connection:
                     "INTEGER NOT NULL DEFAULT 1 CHECK(first_token_redraw_enabled IN (0,1))"
                 )
             if "auto_continue_enabled" not in tbl_cols:
+                default_val = 1 if tbl == "group_prefs" else 0
                 db.execute(
                     f"ALTER TABLE {tbl} ADD COLUMN auto_continue_enabled "
-                    "INTEGER NOT NULL DEFAULT 1 CHECK(auto_continue_enabled IN (0,1))"
+                    f"INTEGER NOT NULL DEFAULT {default_val} CHECK(auto_continue_enabled IN (0,1))"
                 )
         db.executemany("INSERT OR IGNORE INTO slots(id) VALUES(?)", [(i,) for i in range(1, size + 1)])
         if not lab:

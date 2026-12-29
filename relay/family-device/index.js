@@ -144,7 +144,7 @@ function memberPrefsSummary(raw){
   if(!raw||typeof raw!=='object'||Array.isArray(raw)){
     return {
       retry_mode:'off',inject_enabled:false,inject_position:'user_tail',inject_chars:0,inject_skip_non_stream:true,
-      first_token_redraw_enabled:true,auto_continue_enabled:true,
+      first_token_redraw_enabled:true,auto_continue_enabled:false,
     };
   }
   return {
@@ -154,7 +154,7 @@ function memberPrefsSummary(raw){
     inject_chars:Number.isSafeInteger(raw.inject_chars)&&raw.inject_chars>=0&&raw.inject_chars<=8000?raw.inject_chars:0,
     inject_skip_non_stream:raw.inject_skip_non_stream!==false,
     first_token_redraw_enabled:raw.first_token_redraw_enabled!==false,
-    auto_continue_enabled:raw.auto_continue_enabled!==false,
+    auto_continue_enabled:raw.auto_continue_enabled===true,
   };
 }
 function health(raw){

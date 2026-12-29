@@ -423,7 +423,7 @@ function sanitizeMemberPrefsPayload(body) {
     inject_text: text.length <= MAX_INJECT_TEXT_CHARS ? text : text.slice(0, MAX_INJECT_TEXT_CHARS),
     inject_skip_non_stream: body.inject_skip_non_stream !== false,
     first_token_redraw_enabled: body.first_token_redraw_enabled !== false,
-    auto_continue_enabled: body.auto_continue_enabled !== false,
+    auto_continue_enabled: body.auto_continue_enabled === true,
     group_retry_enabled: gp.retry_enabled,
     group_inject_enabled: gp.inject_enabled,
     group_first_token_redraw_enabled: gp.first_token_redraw_enabled,

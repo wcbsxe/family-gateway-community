@@ -126,7 +126,7 @@ def test_db_prefs_crud_validation_and_privacy(tmp_path: Path):
             "inject_chars": len("line1\nline2"),
             "inject_skip_non_stream": False,
             "first_token_redraw_enabled": True,
-            "auto_continue_enabled": True,
+            "auto_continue_enabled": False,
         }
         assert "inject_text" not in summary
 
@@ -138,13 +138,13 @@ def test_db_prefs_crud_validation_and_privacy(tmp_path: Path):
         assert eff.group_retry_enabled is False
         assert eff.group_inject_enabled is False
         assert eff.first_token_redraw_enabled is True
-        assert eff.auto_continue_enabled is True
+        assert eff.auto_continue_enabled is False
         payload = member_prefs_payload(db, 2)
         assert payload["retry_mode"] == "aggressive"
         assert payload["inject_text"] == "line1\nline2"
         assert payload["group_retry_enabled"] is False
         assert payload["first_token_redraw_enabled"] is True
-        assert payload["auto_continue_enabled"] is True
+        assert payload["auto_continue_enabled"] is False
         assert payload["group_first_token_redraw_enabled"] is True
         assert payload["group_auto_continue_enabled"] is True
     finally:
@@ -232,7 +232,10 @@ def test_prompt_injection_creates_system_instruction_and_skips_safely(caplog):
             },
         ],
     )
-    assert w.prepare(tool_resp_req, MODEL, stream=True, prefs=tail_prefs)[0] is tool_resp_req
+    tool_out, _ = w.prepare(tool_resp_req, MODEL, stream=True, prefs=tail_prefs)
+    assert tool_out.contents is tool_resp_req.contents
+    assert tool_out.systemInstruction is None
+    assert tool_out.generationConfig.thinkingConfig == {"mode": 1}
 
     # Still injects on streaming chat that declares tools
     tool_chat_req = _req(
@@ -511,7 +514,7 @@ async def test_family_prefs_http_routes(tmp_path: Path, monkeypatch):
             assert ov_json["lines"][0]["prefs"]["inject_chars"] == len("SECRET_TEXT_123")
             assert "inject_text" not in ov_json["lines"][0]["prefs"]
             assert ov_json["lines"][0]["prefs"]["first_token_redraw_enabled"] is True
-            assert ov_json["lines"][0]["prefs"]["auto_continue_enabled"] is True
+            assert ov_json["lines"][0]["prefs"]["auto_continue_enabled"] is False
     finally:
         bindings.close()
 
@@ -544,7 +547,9 @@ def test_prompt_injection_tool_response_turn_behavior(pos: str, caplog):
     out, mode = w.prepare(tool_resp_req, MODEL, stream=True, prefs=prefs)
     assert mode == "native"
     if pos == "user_tail":
-        assert out is tool_resp_req
+        assert out.contents is tool_resp_req.contents
+        assert out.systemInstruction is None
+        assert out.generationConfig.thinkingConfig == {"mode": 1}
         assert "family_inject=skip_tool_response" in caplog.text
     else:
         assert out.systemInstruction is not None
@@ -2429,7 +2434,7 @@ def test_legacy_db_migrates_new_prefs_columns_and_and_semantics(tmp_path: Path):
         mp = get_member_prefs(migrated, 2)
         assert mp.retry_mode == "safe"
         assert mp.first_token_redraw_enabled is True
-        assert mp.auto_continue_enabled is True
+        assert mp.auto_continue_enabled is False
 
         # Effective semantics = group AND member
         set_group_prefs(

@@ -91,7 +91,7 @@ class MemberPrefs:
     inject_text: str = ""
     inject_skip_non_stream: bool = True
     first_token_redraw_enabled: bool = True
-    auto_continue_enabled: bool = True
+    auto_continue_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -104,7 +104,7 @@ class EffectivePrefs:
     group_retry_enabled: bool
     group_inject_enabled: bool
     first_token_redraw_enabled: bool = True
-    auto_continue_enabled: bool = True
+    auto_continue_enabled: bool = False
     group_first_token_redraw_enabled: bool = True
     group_auto_continue_enabled: bool = True
 
@@ -152,7 +152,7 @@ def get_group_prefs(db: sqlite3.Connection) -> GroupPrefs:
     if has_redraw:
         redraw = bool(row[idx])
         idx += 1
-    auto_cont = True
+    auto_cont = False
     if has_continue:
         auto_cont = bool(row[idx])
     return GroupPrefs(
@@ -248,7 +248,7 @@ def get_member_prefs(db: sqlite3.Connection, member: int) -> MemberPrefs:
     if has_redraw:
         redraw = bool(row[idx])
         idx += 1
-    auto_cont = True
+    auto_cont = False
     if has_continue:
         auto_cont = bool(row[idx])
     return MemberPrefs(

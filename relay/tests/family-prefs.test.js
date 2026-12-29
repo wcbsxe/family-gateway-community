@@ -68,7 +68,7 @@ test('device prefs sanitizers strip unknown fields and never expose inject_text'
     inject_chars: 0,
     inject_skip_non_stream: true,
     first_token_redraw_enabled: true,
-    auto_continue_enabled: true,
+    auto_continue_enabled: false,
   });
 });
 
@@ -149,6 +149,9 @@ test('prefsHandler routes dual-group member prefs and admin group switches safel
   const got = await rGet.json();
   assert.equal(got.inject_text, 'MY_PROMPT');
   assert.equal('extra_secret' in got, false);
+  assert.equal(got.auto_continue_enabled, false);
+  assert.equal(got.first_token_redraw_enabled, true);
+  assert.equal(got.group_auto_continue_enabled, true);
   assert.equal(calls.at(-1).label, 'fg2');
   assert.equal(calls.at(-1).headers['x-goog-api-key'], 'chan2');
 
@@ -328,4 +331,91 @@ test('prefsHandler routes 3-group FAMILY_PANEL_SOCKETS and fails closed on inval
     method: 'POST', headers: h,
     body: JSON.stringify({group: 'family02', retry_enabled: true, inject_enabled: false}),
   })).status, 503);
+});
+
+test('prefsHandler defaults member auto_continue_enabled to false and preserves explicit true', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prefs-ac-'));
+  process.env.CREDENTIALS_DIRECTORY = dir;
+  delete process.env.FAMILY_PANEL_SOCKET;
+  delete process.env.FAMILY_PANEL_SOCKETS;
+  t.after(() => {
+    delete process.env.CREDENTIALS_DIRECTORY;
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+
+  const auth = await listen(t, (req, res) => {
+    res.writeHead(200, {'content-type': 'application/json'});
+    res.end(JSON.stringify({
+      success: true,
+      data: req.url.endsWith('/sessions') ? [{current: true}] : {id: 3, group: 'family01', role: 1, status: 1},
+    }));
+  });
+
+  let nextResponse = {};
+  const fg1 = await listen(t, async (req, res) => {
+    for await (const _ of req) { /* drain */ }
+    res.writeHead(200, {'content-type': 'application/json'});
+    res.end(JSON.stringify(nextResponse));
+  });
+
+  const port = await listen(t, prefsHandler(auth, fg1, 'chan1', {maxAttempts: 20}));
+  const url = 'http://127.0.0.1:' + port + '/family/api/prefs';
+  const h = {Authorization: 'Bearer tok', 'Content-Type': 'application/json'};
+
+  const base = {
+    retry_mode: 'safe',
+    inject_enabled: false,
+    inject_position: 'user_tail',
+    inject_text: '',
+    inject_skip_non_stream: true,
+    group_retry_enabled: true,
+    group_inject_enabled: true,
+  };
+
+  // Omitted -> false (group switch & redraw remain default true)
+  nextResponse = {...base};
+  let r = await fetch(url, {headers: {Authorization: 'Bearer tok'}});
+  assert.equal(r.status, 200);
+  let body = await r.json();
+  assert.equal(body.auto_continue_enabled, false);
+  assert.equal(body.first_token_redraw_enabled, true);
+  assert.equal(body.group_auto_continue_enabled, true);
+
+  // Explicit true -> true (preserves existing opted-in members)
+  nextResponse = {...base, auto_continue_enabled: true};
+  r = await fetch(url, {headers: {Authorization: 'Bearer tok'}});
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).auto_continue_enabled, true);
+
+  // Explicit false -> false
+  nextResponse = {...base, auto_continue_enabled: false};
+  r = await fetch(url, {headers: {Authorization: 'Bearer tok'}});
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).auto_continue_enabled, false);
+
+  // Non-boolean truthy values -> false (strict === true)
+  for (const val of [1, 'yes']) {
+    nextResponse = {...base, auto_continue_enabled: val};
+    r = await fetch(url, {headers: {Authorization: 'Bearer tok'}});
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).auto_continue_enabled, false);
+  }
+
+  // POST echoing explicit true / false
+  const postBase = {
+    retry_mode: 'safe',
+    inject_enabled: false,
+    inject_position: 'user_tail',
+    inject_text: '',
+    inject_skip_non_stream: true,
+  };
+  nextResponse = {...base, auto_continue_enabled: true};
+  r = await fetch(url, {method: 'POST', headers: h, body: JSON.stringify({...postBase, auto_continue_enabled: true})});
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).auto_continue_enabled, true);
+
+  nextResponse = {...base, auto_continue_enabled: false};
+  r = await fetch(url, {method: 'POST', headers: h, body: JSON.stringify({...postBase, auto_continue_enabled: false})});
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).auto_continue_enabled, false);
 });

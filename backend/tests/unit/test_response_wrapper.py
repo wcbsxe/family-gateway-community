@@ -90,7 +90,8 @@ def test_completed_mcp_tail_unchanged(role):
         ],
     )
     out, mode = w.prepare(req, MODEL)
-    assert mode == "buffer" and out is req
+    assert mode == "buffer" and out.contents is req.contents and out.tools is req.tools
+    assert out.generationConfig.thinkingConfig == {"mode": 1}
     assert (
         normalize_gemini_request(out, MODEL).contents[-1].parts[0].function_response[-1]
         == "1"
@@ -133,7 +134,10 @@ def test_non_text_tail_is_not_discarded(part):
 @pytest.mark.parametrize("level", ["high", "low"])
 def test_off_and_opt_in(model, level):
     req = request()
-    assert w.prepare(req, model) == (req, "native")
+    out, mode = w.prepare(req, model)
+    assert mode == "native" and out.contents is req.contents and out.tools is None
+    assert out.generationConfig.thinkingConfig == {"mode": 1}
+    assert req.generationConfig is None
     req = request(
         familyComplete=True,
         generationConfig={
@@ -172,7 +176,8 @@ def test_mcp_unchanged():
         tools=[{"functionDeclarations": [{"name": f"fixture_{i}"} for i in range(19)]}],
     )
     out, mode = w.prepare(req, MODEL)
-    assert out is req and mode == "buffer"
+    assert mode == "buffer" and out.tools is req.tools
+    assert out.generationConfig.thinkingConfig == {"mode": 1}
     assert w.TOOL not in str(out.tools)
 
 
@@ -727,7 +732,8 @@ def test_consecutive_plain_model_turns_untouched():
         ]
     )
     out, _ = w.prepare(req, MODEL)
-    assert out is req
+    assert out.contents is req.contents
+    assert out.generationConfig.thinkingConfig == {"mode": 1}
 
 
 def test_mid_history_tool_turn_order_rejected(caplog):
@@ -798,7 +804,9 @@ def test_mid_history_tool_turn_order_rejected(caplog):
             },
         ]
     )
-    assert w.prepare(good, MODEL)[0] is good
+    good_out, _ = w.prepare(good, MODEL)
+    assert good_out.contents is good.contents
+    assert good_out.generationConfig.thinkingConfig == {"mode": 1}
 
 
 @pytest.mark.asyncio
@@ -1412,8 +1420,10 @@ async def test_media_input_routes_to_buffer_and_blocks_truncated_stream(tmp_path
                 current_usage.reset(tok)
                 u.close()
             assert mode1 == mode2 == "buffer"
-            assert out1 is req and out2 is out1
+            assert out2 is out1
             assert out1.tools is None and out2.tools is None
+            assert out1.generationConfig.thinkingConfig == {"mode": 1}
+            assert req.generationConfig is None
             assert b.db.execute(
                 "SELECT mode, route_reason, has_tools FROM delivery_events WHERE request_id=?",
                 (u.id,),
@@ -1452,6 +1462,100 @@ async def test_media_input_routes_to_buffer_and_blocks_truncated_stream(tmp_path
         async for ev in w.complete_events(truncated(), "buffer"):
             emitted.append(ev)
     assert emitted == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["wrap", "buffer"])
+async def test_complete_events_streams_thinking_immediately_without_buffering_or_dup(mode):
+    seen = []
+
+    async def gen():
+        yield "thinking", "step-1 "
+        # Before body arrives, thinking MUST already be yielded
+        yield "thinking", "step-2"
+        if mode == "wrap":
+            yield "tool_calls", [call("final-answer", "c1")]
+        else:
+            yield "body", "final-answer"
+        yield "finish_reason", 1
+
+    async for ev in w.complete_events(gen(), mode):
+        seen.append(ev)
+
+    thought_events = [v for k, v in seen if k == "thinking"]
+    body_events = [v for k, v in seen if k == "body"]
+    assert thought_events == ["step-1 ", "step-2"]
+    assert "".join(body_events) == "final-answer"
+    # Thoughts appear before buffered body
+    first_thought_idx = next(i for i, (k, _) in enumerate(seen) if k == "thinking")
+    first_body_idx = next(i for i, (k, _) in enumerate(seen) if k == "body")
+    assert first_thought_idx < first_body_idx
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["wrap", "buffer"])
+async def test_complete_events_preserves_streamed_thinking_even_if_truncated(mode):
+    seen = []
+
+    async def truncated_after_thinking():
+        yield "thinking", "live-thought"
+        yield "body", "unverified-partial"
+
+    with pytest.raises(w.DeliveryError):
+        async for ev in w.complete_events(truncated_after_thinking(), mode):
+            seen.append(ev)
+    assert seen == [("thinking", "live-thought")]
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-helium"],
+)
+def test_ensure_thinking_summary_adds_mode_1_only_on_gemini4_omitted_cfg(model):
+    req = request(familyComplete=False)
+    out, mode = w.prepare(req, model)
+    assert mode == "native"
+    assert req.generationConfig is None
+    assert out.generationConfig.thinkingConfig == {"mode": 1}
+    # Idempotent
+    out2, _ = w.prepare(out, model)
+    assert out2 is out
+
+    # Explicit thinkingLevel / thinkingBudget / reasoningEffort preserved untouched
+    req_level = request(generationConfig={"thinkingConfig": {"thinkingLevel": "low"}})
+    out_level, _ = w.prepare(req_level, model)
+    assert out_level.generationConfig.thinkingConfig == {"thinkingLevel": "low"}
+
+    req_budget = request(generationConfig={"thinkingConfig": {"thinkingBudget": 1024}})
+    out_budget, _ = w.prepare(req_budget, model)
+    assert out_budget.generationConfig.thinkingConfig == {"thinkingBudget": 1024}
+
+    req_eff = request(reasoningEffort="low")
+    out_eff, _ = w.prepare(req_eff, model)
+    assert out_eff.generationConfig is None
+
+    # Empty dict gets mode=1 without mutating input
+    req_empty = request(generationConfig={"thinkingConfig": {}, "temperature": 0.6})
+    out_empty, _ = w.prepare(req_empty, model)
+    assert out_empty.generationConfig.thinkingConfig == {"mode": 1}
+    assert out_empty.generationConfig.temperature == 0.6
+    assert req_empty.generationConfig.thinkingConfig == {}
+
+    # includeThoughts=False or non-text output config untouched
+    req_off = request(generationConfig={"thinkingConfig": {"includeThoughts": False}})
+    out_off, _ = w.prepare(req_off, model)
+    assert out_off.generationConfig.thinkingConfig == {"includeThoughts": False}
+
+    req_json = request(generationConfig={"responseMimeType": "application/json"})
+    out_json, _ = w.prepare(req_json, model)
+    assert out_json.generationConfig.thinkingConfig is None
+
+
+def test_ensure_thinking_summary_skips_flash():
+    req = request(familyComplete=False)
+    out, _ = w.prepare(req, "gemini-3.8-flash")
+    assert out.generationConfig is None
+
 
 
 @pytest.mark.asyncio
@@ -1494,8 +1598,10 @@ async def test_history_routes_to_buffer_and_blocks_truncated_stream(tmp_path, co
                 current_usage.reset(tok)
                 u.close()
             assert mode1 == mode2 == "buffer"
-            assert out1 is req and out2 is out1
+            assert out2 is out1
             assert out1.tools is None and out2.tools is None
+            assert out1.generationConfig.thinkingConfig == {"mode": 1}
+            assert req.generationConfig is None
             assert b.db.execute(
                 "SELECT mode, route_reason, has_tools FROM delivery_events WHERE request_id=?",
                 (u.id,),
@@ -1512,3 +1618,96 @@ async def test_history_routes_to_buffer_and_blocks_truncated_stream(tmp_path, co
         async for ev in w.complete_events(truncated(), "buffer"):
             emitted.append(ev)
     assert emitted == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["wrap", "buffer"])
+async def test_complete_events_streams_thinking_immediately_without_buffering_or_dup(mode):
+    seen = []
+
+    async def gen():
+        yield "thinking", "step-1 "
+        # Before body arrives, thinking MUST already be yielded
+        yield "thinking", "step-2"
+        if mode == "wrap":
+            yield "tool_calls", [call("final-answer", "c1")]
+        else:
+            yield "body", "final-answer"
+        yield "finish_reason", 1
+
+    async for ev in w.complete_events(gen(), mode):
+        seen.append(ev)
+
+    thought_events = [v for k, v in seen if k == "thinking"]
+    body_events = [v for k, v in seen if k == "body"]
+    assert thought_events == ["step-1 ", "step-2"]
+    assert "".join(body_events) == "final-answer"
+    # Thoughts appear before buffered body
+    first_thought_idx = next(i for i, (k, _) in enumerate(seen) if k == "thinking")
+    first_body_idx = next(i for i, (k, _) in enumerate(seen) if k == "body")
+    assert first_thought_idx < first_body_idx
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["wrap", "buffer"])
+async def test_complete_events_preserves_streamed_thinking_even_if_truncated(mode):
+    seen = []
+
+    async def truncated_after_thinking():
+        yield "thinking", "live-thought"
+        yield "body", "unverified-partial"
+
+    with pytest.raises(w.DeliveryError):
+        async for ev in w.complete_events(truncated_after_thinking(), mode):
+            seen.append(ev)
+    assert seen == [("thinking", "live-thought")]
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-helium"],
+)
+def test_ensure_thinking_summary_adds_mode_1_only_on_gemini4_omitted_cfg(model):
+    req = request(familyComplete=False)
+    out, mode = w.prepare(req, model)
+    assert mode == "native"
+    assert req.generationConfig is None
+    assert out.generationConfig.thinkingConfig == {"mode": 1}
+    # Idempotent
+    out2, _ = w.prepare(out, model)
+    assert out2 is out
+
+    # Explicit thinkingLevel / thinkingBudget / reasoningEffort preserved untouched
+    req_level = request(generationConfig={"thinkingConfig": {"thinkingLevel": "low"}})
+    out_level, _ = w.prepare(req_level, model)
+    assert out_level.generationConfig.thinkingConfig == {"thinkingLevel": "low"}
+
+    req_budget = request(generationConfig={"thinkingConfig": {"thinkingBudget": 1024}})
+    out_budget, _ = w.prepare(req_budget, model)
+    assert out_budget.generationConfig.thinkingConfig == {"thinkingBudget": 1024}
+
+    req_eff = request(reasoningEffort="low")
+    out_eff, _ = w.prepare(req_eff, model)
+    assert out_eff.generationConfig is None
+
+    # Empty dict gets mode=1 without mutating input
+    req_empty = request(generationConfig={"thinkingConfig": {}, "temperature": 0.6})
+    out_empty, _ = w.prepare(req_empty, model)
+    assert out_empty.generationConfig.thinkingConfig == {"mode": 1}
+    assert out_empty.generationConfig.temperature == 0.6
+    assert req_empty.generationConfig.thinkingConfig == {}
+
+    # includeThoughts=False or non-text output config untouched
+    req_off = request(generationConfig={"thinkingConfig": {"includeThoughts": False}})
+    out_off, _ = w.prepare(req_off, model)
+    assert out_off.generationConfig.thinkingConfig == {"includeThoughts": False}
+
+    req_json = request(generationConfig={"responseMimeType": "application/json"})
+    out_json, _ = w.prepare(req_json, model)
+    assert out_json.generationConfig.thinkingConfig is None
+
+
+def test_ensure_thinking_summary_skips_flash():
+    req = request(familyComplete=False)
+    out, _ = w.prepare(req, "gemini-3.8-flash")
+    assert out.generationConfig is None

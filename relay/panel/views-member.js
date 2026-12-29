@@ -76,7 +76,7 @@ export function updatePrefsHints() {
   if (acHint) {
     acHint.className = state.groupPrefs.auto_continue_enabled !== false ? 'subtle-text' : 'warn-text';
     acHint.textContent = state.groupPrefs.auto_continue_enabled !== false
-      ? '默认开启。纯文本长回复若中途断流或续写超时，会在内存中自动降为低思考续写（最多 2 次）并保底交付。'
+      ? '默认关闭（按需开启）。开启后，纯文本长回复若中途断流或续写超时，会在内存中自动降为低思考续写（最多 2 次）并保底交付。'
       : '管理员当前已关闭本组断流自动续写总开关，保存后待管理员重新开启才会生效。';
   }
   if (injHint) {
@@ -103,7 +103,7 @@ export function resetMemberPrefs() {
   const boxEl = getEl('prefsBox');
   if (modeEl) modeEl.value = 'off';
   if (frChk) frChk.checked = true;
-  if (acChk) acChk.checked = true;
+  if (acChk) acChk.checked = false;
   if (injChk) injChk.checked = false;
   if (posEl) posEl.value = 'user_tail';
   if (skipEl) skipEl.checked = true;
@@ -131,7 +131,7 @@ export function applyMemberPrefs(p) {
   const txtEl = getEl('prefInjectText');
   if (modeEl) modeEl.value = RETRY_LABELS[p.retry_mode] ? p.retry_mode : 'off';
   if (frChk) frChk.checked = p.first_token_redraw_enabled !== false;
-  if (acChk) acChk.checked = p.auto_continue_enabled !== false;
+  if (acChk) acChk.checked = p.auto_continue_enabled === true;
   if (injChk) injChk.checked = p.inject_enabled === true;
   if (posEl) posEl.value = POS_LABELS[p.inject_position] ? p.inject_position : 'user_tail';
   if (skipEl) skipEl.checked = p.inject_skip_non_stream !== false;
@@ -198,7 +198,7 @@ export async function saveMemberPrefs(clearInject = false) {
   const payload = {
     retry_mode: getEl('prefRetryMode')?.value || 'off',
     first_token_redraw_enabled: getEl('prefFirstRedrawEnabled')?.checked !== false,
-    auto_continue_enabled: getEl('prefAutoContinueEnabled')?.checked !== false,
+    auto_continue_enabled: Boolean(getEl('prefAutoContinueEnabled')?.checked),
     inject_enabled: Boolean(getEl('prefInjectEnabled')?.checked),
     inject_position: getEl('prefInjectPos')?.value || 'user_tail',
     inject_text: getEl('prefInjectText')?.value || '',
@@ -542,7 +542,7 @@ export function renderMemberPortal(root, { data, user, onRefresh, onToggleTheme,
   const prefRetryHint = el('small', { id: 'prefRetryHint', className: 'subtle-text' });
   const prefFirstRedrawEnabled = el('input', { id: 'prefFirstRedrawEnabled', type: 'checkbox', checked: true, onchange: onPrefsEdit });
   const prefFirstRedrawHint = el('small', { id: 'prefFirstRedrawHint', className: 'subtle-text' });
-  const prefAutoContinueEnabled = el('input', { id: 'prefAutoContinueEnabled', type: 'checkbox', checked: true, onchange: onPrefsEdit });
+  const prefAutoContinueEnabled = el('input', { id: 'prefAutoContinueEnabled', type: 'checkbox', checked: false, onchange: onPrefsEdit });
   const prefAutoContinueHint = el('small', { id: 'prefAutoContinueHint', className: 'subtle-text' });
   const prefInjectEnabled = el('input', { id: 'prefInjectEnabled', type: 'checkbox', onchange: onPrefsEdit });
   const prefInjectHint = el('small', { id: 'prefInjectHint', className: 'subtle-text' });

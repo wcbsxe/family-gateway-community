@@ -64,7 +64,10 @@ def _setup_family_env(
     retry_enabled: bool = True,
     first_token_redraw_enabled: bool = True,
     auto_continue_enabled: bool = True,
+    member_auto_continue_enabled: bool | None = None,
 ):
+    from aistudio_api.family.prefs import set_member_prefs
+
     db_path = tmp_path / "family.db"
     db = open_database(db_path)
     bindings = Bindings(db_path)
@@ -76,6 +79,19 @@ def _setup_family_env(
         inject_enabled=False,
         first_token_redraw_enabled=first_token_redraw_enabled,
         auto_continue_enabled=auto_continue_enabled,
+    )
+    if member_auto_continue_enabled is None:
+        member_auto_continue_enabled = auto_continue_enabled
+    set_member_prefs(
+        db,
+        2,
+        retry_mode="off",
+        inject_enabled=False,
+        inject_position="user_tail",
+        inject_text="",
+        inject_skip_non_stream=True,
+        first_token_redraw_enabled=True,
+        auto_continue_enabled=member_auto_continue_enabled,
     )
     version, slot, member, account = db.execute(
         "SELECT version, slot, member, account FROM bindings WHERE ended_ns IS NULL"
@@ -627,7 +643,13 @@ async def test_no_autocontinue_on_ineligible_failures(
     assert call_idx == 1
     assert current_guard.get() is None
     assert status == 200  # native stream already sent initial chunk/thinking before error SSE
-    assert any('{"error":' in c for c in chunks)
+    if case == "thinking_only":
+        events = _parse_sse_events(chunks)
+        body_text = _collect_text(events)
+        assert "[提示：" in body_text
+        assert "缺少结束标记" in body_text
+    else:
+        assert any('{"error":' in c for c in chunks)
     assert wrapper.PARTIAL_DELIVERY_NOTICE not in "".join(chunks)
     assert SECRET_TEXT not in caplog.text
 
@@ -1031,6 +1053,144 @@ async def test_auto_continue_disabled_skips_continue_and_partial_notice(
     assert call_idx == 1
     raw = "".join(chunks)
     assert wrapper.PARTIAL_DELIVERY_NOTICE.strip() not in raw
+
+
+@pytest.mark.asyncio
+async def test_member_default_auto_continue_is_off(tmp_path: Path, monkeypatch):
+    db_path = tmp_path / "family.db"
+    db = open_database(db_path)
+    bindings = Bindings(db_path)
+    bindings.bind(1, 2, "acc_synth", shared=False)
+    bindings.pause(1, False)
+    # Do NOT touch member_prefs: verify fresh member defaults to auto_continue_enabled=False
+    set_group_prefs(
+        db,
+        retry_enabled=True,
+        inject_enabled=False,
+        first_token_redraw_enabled=True,
+        auto_continue_enabled=True,
+    )
+    version, slot, member, account = db.execute(
+        "SELECT version, slot, member, account FROM bindings WHERE ended_ns IS NULL"
+    ).fetchone()
+    ctx = SessionContext(auth_user="0", tier="Pro", cookies={"SID": "synth"}, cookie_id="cid1")
+    route = Route(
+        binding=SimpleNamespace(version=version, slot=slot, member=member, account=account),
+        client=SimpleNamespace(),
+        ctx=ctx,
+    )
+    usage = Usage(db, version)
+    captured_reqs: list[GeminiGenerateContentRequest] = []
+    _patch_runtime(monkeypatch, ctx, captured_reqs)
+
+    call_idx = 0
+
+    class FakeClient:
+        async def stream_generate_content(self, *, model: str, prepared):
+            nonlocal call_idx
+            call_idx += 1
+            usage.round = 1
+            usage.dispatch()
+            yield ("body", LONG_PART_A)
+            raise TransportError("stream ended before EOF")
+
+    rtok = family_route.set(route)
+    utok = current_usage.set(usage)
+    try:
+        resp = await api.handle_gemini_generate_content(
+            MODEL, _make_req(complete=False, thinking_level="HIGH"), FakeClient(), stream=True
+        )
+        status, chunks, _ = await _collect_stream_response(resp)
+    finally:
+        usage.close()
+        current_usage.reset(utok)
+        family_route.reset(rtok)
+        db.close()
+
+    assert status == 200
+    assert call_idx == 1
+    assert wrapper.PARTIAL_DELIVERY_NOTICE.strip() not in "".join(chunks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("complete", [True, False])
+async def test_post_thinking_zero_body_drop_emits_chinese_notice_instead_of_blank(
+    tmp_path: Path, monkeypatch, complete: bool
+):
+    db, route, usage, ctx = _setup_family_env(tmp_path, auto_continue_enabled=False)
+    captured_reqs: list[GeminiGenerateContentRequest] = []
+    _patch_runtime(monkeypatch, ctx, captured_reqs)
+
+    class FakeClient:
+        async def stream_generate_content(self, *, model: str, prepared):
+            usage.round = 1
+            usage.dispatch()
+            yield ("thinking", "正在推理第一段")
+            yield ("finish_reason", None)
+            yield ("done", None)
+
+    rtok = family_route.set(route)
+    utok = current_usage.set(usage)
+    try:
+        resp = await api.handle_gemini_generate_content(
+            MODEL, _make_req(complete=complete, thinking_level="HIGH"), FakeClient(), stream=True
+        )
+        status, chunks, err = await _collect_stream_response(resp)
+    finally:
+        usage.close()
+        current_usage.reset(utok)
+        family_route.reset(rtok)
+        db.close()
+
+    assert status == 200
+    assert err is None
+    events = _parse_sse_events(chunks)
+    # Thought chunk streamed cleanly
+    thought_parts = [
+        p.get("text", "")
+        for ev in events
+        for cand in ev.get("candidates", [])
+        for p in cand.get("content", {}).get("parts", [])
+        if p.get("thought") is True
+    ]
+    assert "正在推理第一段" in "".join(thought_parts)
+    # Visible Chinese error notice delivered as body text so New API never swallows it
+    body_text = _collect_text(events)
+    assert "[提示：" in body_text
+    assert "缺少结束标记" in body_text
+    assert events[-1]["candidates"][0]["finishReason"] == "STOP"
+
+
+@pytest.mark.asyncio
+async def test_pre_yield_error_still_preserves_http_status_code(tmp_path: Path, monkeypatch):
+    db, route, usage, ctx = _setup_family_env(tmp_path, auto_continue_enabled=False)
+    captured_reqs: list[GeminiGenerateContentRequest] = []
+    _patch_runtime(monkeypatch, ctx, captured_reqs)
+
+    class FakeClient:
+        async def stream_generate_content(self, *, model: str, prepared):
+            usage.round = 1
+            usage.dispatch()
+            yield ("finish_reason", None)
+            yield ("done", None)
+
+    rtok = family_route.set(route)
+    utok = current_usage.set(usage)
+    try:
+        resp = await api.handle_gemini_generate_content(
+            MODEL, _make_req(complete=False, thinking_level="HIGH"), FakeClient(), stream=True
+        )
+        status, chunks, err = await _collect_stream_response(resp)
+    finally:
+        usage.close()
+        current_usage.reset(utok)
+        family_route.reset(rtok)
+        db.close()
+
+    assert status == 502
+    assert err is not None
+    assert "[提示：" not in "".join(chunks)
+
     assert '"code":504' in raw or '"code": 504' in raw
 
 
@@ -1070,3 +1230,140 @@ async def test_auto_continue_disabled_skips_eof_continuation(
     assert call_idx == 1
     raw = "".join(chunks)
     assert wrapper.PARTIAL_DELIVERY_NOTICE.strip() not in raw
+
+
+@pytest.mark.asyncio
+async def test_member_default_auto_continue_is_off(tmp_path: Path, monkeypatch):
+    db_path = tmp_path / "family.db"
+    db = open_database(db_path)
+    bindings = Bindings(db_path)
+    bindings.bind(1, 2, "acc_synth", shared=False)
+    bindings.pause(1, False)
+    # Do NOT touch member_prefs: verify fresh member defaults to auto_continue_enabled=False
+    set_group_prefs(
+        db,
+        retry_enabled=True,
+        inject_enabled=False,
+        first_token_redraw_enabled=True,
+        auto_continue_enabled=True,
+    )
+    version, slot, member, account = db.execute(
+        "SELECT version, slot, member, account FROM bindings WHERE ended_ns IS NULL"
+    ).fetchone()
+    ctx = SessionContext(auth_user="0", tier="Pro", cookies={"SID": "synth"}, cookie_id="cid1")
+    route = Route(
+        binding=SimpleNamespace(version=version, slot=slot, member=member, account=account),
+        client=SimpleNamespace(),
+        ctx=ctx,
+    )
+    usage = Usage(db, version)
+    captured_reqs: list[GeminiGenerateContentRequest] = []
+    _patch_runtime(monkeypatch, ctx, captured_reqs)
+
+    call_idx = 0
+
+    class FakeClient:
+        async def stream_generate_content(self, *, model: str, prepared):
+            nonlocal call_idx
+            call_idx += 1
+            usage.round = 1
+            usage.dispatch()
+            yield ("body", LONG_PART_A)
+            raise TransportError("stream ended before EOF")
+
+    rtok = family_route.set(route)
+    utok = current_usage.set(usage)
+    try:
+        resp = await api.handle_gemini_generate_content(
+            MODEL, _make_req(complete=False, thinking_level="HIGH"), FakeClient(), stream=True
+        )
+        status, chunks, _ = await _collect_stream_response(resp)
+    finally:
+        usage.close()
+        current_usage.reset(utok)
+        family_route.reset(rtok)
+        db.close()
+
+    assert status == 200
+    assert call_idx == 1
+    assert wrapper.PARTIAL_DELIVERY_NOTICE.strip() not in "".join(chunks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("complete", [True, False])
+async def test_post_thinking_zero_body_drop_emits_chinese_notice_instead_of_blank(
+    tmp_path: Path, monkeypatch, complete: bool
+):
+    db, route, usage, ctx = _setup_family_env(tmp_path, auto_continue_enabled=False)
+    captured_reqs: list[GeminiGenerateContentRequest] = []
+    _patch_runtime(monkeypatch, ctx, captured_reqs)
+
+    class FakeClient:
+        async def stream_generate_content(self, *, model: str, prepared):
+            usage.round = 1
+            usage.dispatch()
+            yield ("thinking", "正在推理第一段")
+            yield ("finish_reason", None)
+            yield ("done", None)
+
+    rtok = family_route.set(route)
+    utok = current_usage.set(usage)
+    try:
+        resp = await api.handle_gemini_generate_content(
+            MODEL, _make_req(complete=complete, thinking_level="HIGH"), FakeClient(), stream=True
+        )
+        status, chunks, err = await _collect_stream_response(resp)
+    finally:
+        usage.close()
+        current_usage.reset(utok)
+        family_route.reset(rtok)
+        db.close()
+
+    assert status == 200
+    assert err is None
+    events = _parse_sse_events(chunks)
+    # Thought chunk streamed cleanly
+    thought_parts = [
+        p.get("text", "")
+        for ev in events
+        for cand in ev.get("candidates", [])
+        for p in cand.get("content", {}).get("parts", [])
+        if p.get("thought") is True
+    ]
+    assert "正在推理第一段" in "".join(thought_parts)
+    # Visible Chinese error notice delivered as body text so New API never swallows it
+    body_text = _collect_text(events)
+    assert "[提示：" in body_text
+    assert "缺少结束标记" in body_text
+    assert events[-1]["candidates"][0]["finishReason"] == "STOP"
+
+
+@pytest.mark.asyncio
+async def test_pre_yield_error_still_preserves_http_status_code(tmp_path: Path, monkeypatch):
+    db, route, usage, ctx = _setup_family_env(tmp_path, auto_continue_enabled=False)
+    captured_reqs: list[GeminiGenerateContentRequest] = []
+    _patch_runtime(monkeypatch, ctx, captured_reqs)
+
+    class FakeClient:
+        async def stream_generate_content(self, *, model: str, prepared):
+            usage.round = 1
+            usage.dispatch()
+            yield ("finish_reason", None)
+            yield ("done", None)
+
+    rtok = family_route.set(route)
+    utok = current_usage.set(usage)
+    try:
+        resp = await api.handle_gemini_generate_content(
+            MODEL, _make_req(complete=False, thinking_level="HIGH"), FakeClient(), stream=True
+        )
+        status, chunks, err = await _collect_stream_response(resp)
+    finally:
+        usage.close()
+        current_usage.reset(utok)
+        family_route.reset(rtok)
+        db.close()
+
+    assert status == 502
+    assert err is not None
+    assert "[提示：" not in "".join(chunks)

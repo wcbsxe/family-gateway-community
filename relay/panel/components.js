@@ -188,7 +188,7 @@ export function estimateNotice(p, showConservative, shared) {
 export function prefsSummaryText(p) {
   const retry = RETRY_LABELS[p?.retry_mode] || '关闭';
   const redraw = p?.first_token_redraw_enabled === false ? '已关' : '已开';
-  const cont = p?.auto_continue_enabled === false ? '已关' : '已开';
+  const cont = p?.auto_continue_enabled === true ? '已开' : '已关';
   const inj = p?.inject_enabled
     ? '已开（' +
       (POS_LABELS[p.inject_position] || '末条用户末尾') +

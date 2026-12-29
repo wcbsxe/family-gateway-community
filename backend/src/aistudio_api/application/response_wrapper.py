@@ -38,6 +38,14 @@ CHAT_MODELS = {
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
 }
+GEMINI4_CHAT_MODELS = frozenset(
+    {
+        "gemini-helium",
+        "gemini-4-carbon",
+        "gemini-4-neon",
+        "gemini-4-hydrogen",
+    }
+)
 TOOL = "emit_complete_response"
 WRAP_TOOL_DESCRIPTION = (
     f"Submit the entire final answer for this turn in a single call to the {TOOL} "
@@ -530,6 +538,57 @@ def _normalize_thinking(
     )
 
 
+def _ensure_thinking_summary(
+    req: GeminiGenerateContentRequest, bare_model: str, *, stream: bool = True
+) -> GeminiGenerateContentRequest:
+    """Request thought summaries on Gemini 4 base streaming requests when omitted."""
+    if not stream or bare_model not in GEMINI4_CHAT_MODELS:
+        return req
+    cfg = req.generationConfig
+    if cfg and (
+        cfg.responseSchema is not None
+        or cfg.responseMimeType not in (None, "text/plain")
+        or cfg.responseModalities not in (None, [], ["TEXT"])
+        or cfg.imageConfig is not None
+        or cfg.speechConfig is not None
+        or cfg.videoConfig is not None
+    ):
+        return req
+    if req.reasoningEffort is not None or (cfg and cfg.reasoningEffort is not None):
+        return req
+    if cfg is None:
+        return req.model_copy(
+            update={"generationConfig": GeminiGenerationConfig(thinkingConfig={"mode": 1})}
+        )
+    tc = cfg.thinkingConfig
+    if tc is None:
+        return req.model_copy(
+            update={"generationConfig": cfg.model_copy(update={"thinkingConfig": {"mode": 1}})}
+        )
+    if not isinstance(tc, dict):
+        return req
+    if tc.get("includeThoughts") is False or tc.get("include_thoughts") is False:
+        return req
+    has_explicit_setting = any(
+        tc.get(k) is not None
+        for k in (
+            "thinkingLevel",
+            "thinking_level",
+            "level",
+            "thinkingBudget",
+            "thinking_budget",
+            "budget",
+            "mode",
+        )
+    )
+    if has_explicit_setting:
+        return req
+    updated_tc = {**tc, "mode": 1}
+    return req.model_copy(
+        update={"generationConfig": cfg.model_copy(update={"thinkingConfig": updated_tc})}
+    )
+
+
 def _apply_prompt_injection(
     req: GeminiGenerateContentRequest,
     bare_model: str,
@@ -653,6 +712,7 @@ def prepare(
         req = _normalize_tail(req)
         req = _normalize_tool_turn_order(req)
         req = _normalize_thinking(req, bare_model)
+        req = _ensure_thinking_summary(req, bare_model, stream=stream)
         if not prompt_injected:
             injected_req = _apply_prompt_injection(
                 req, bare_model, stream=stream, prefs=prefs
@@ -936,10 +996,8 @@ async def complete_events(
         elif kind == "thinking":
             if bool(value):
                 saw_thinking = True
-            if mode == "buffer":
-                if isinstance(value, str):
-                    buf.charge(value)
-                pending.append((kind, value))
+                # Stream thoughts immediately so clients can watch progress even in wrap/buffer mode.
+                yield kind, value
         elif kind == "body" and isinstance(value, str):
             buf.charge(value)
             buf.plain.append(value)
