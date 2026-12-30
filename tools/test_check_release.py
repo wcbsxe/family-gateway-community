@@ -1,8 +1,14 @@
 """Synthetic tests for the public source boundary."""
 
+import sys
 import unittest
 import zipfile
 from io import BytesIO
+from pathlib import Path
+
+TOOLS_DIR = str(Path(__file__).resolve().parent)
+if TOOLS_DIR not in sys.path:
+    sys.path.insert(0, TOOLS_DIR)
 
 from check_release import check_text, detect, permitted, verify_zip
 
@@ -10,21 +16,34 @@ from check_release import check_text, detect, permitted, verify_zip
 class ReleaseTests(unittest.TestCase):
     def test_paths(self):
         for name in (
+            "CONTRIBUTING.md",
+            "SECURITY.md",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            ".github/ISSUE_TEMPLATE/bug_report.yml",
+            ".github/ISSUE_TEMPLATE/feature_request.yml",
+            ".github/ISSUE_TEMPLATE/config.yml",
             "docs/test.md",
+            "docs/升级指南.md",
             "config/testing.env.example",
             "tools/check_release.py",
+            "tools/verify_local.py",
         ):
-            self.assertTrue(permitted(name))
+            self.assertTrue(permitted(name), name)
         for name in (
             "docs/../test.md",
             ".local/test.py",
+            ".env",
             "relay/.env",
             "relay/config.json",
             "backend/accounts/test.py",
             "docs/screenshot.png",
             "docs/private/key.md",
+            ".github/workflows/ci.yml",
+            ".github/secret.txt",
+            ".github/ISSUE_TEMPLATE/other.yml",
+            ".github/.env",
         ):
-            self.assertFalse(permitted(name))
+            self.assertFalse(permitted(name), name)
 
     def test_patterns(self):
         for value in (

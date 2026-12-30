@@ -1,0 +1,53 @@
+name: 缺陷反馈
+description: 反馈社区版源码、组装脚本、Relay 或文档中的问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！提交前请确认已阅读 [SECURITY.md](../../SECURITY.md)：**请勿在 Issue 中粘贴真实 Cookies、控制密钥、渠道密钥、API Key、真实邮箱或聊天正文**。如涉及安全漏洞，请使用私密安全公告通道。
+  - type: input
+    id: version
+    attributes:
+      label: 社区版版本
+      description: 请填写仓库 VERSION 文件中的版本号或对应提交 SHA
+      placeholder: "例如：1.3.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: 部署形态
+      options:
+        - 单组部署
+        - 双组 / 多组部署
+        - 仅本地源码组装与测试
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 故障现象与复现步骤
+      description: 请描述触发条件、操作步骤、预期行为与实际结果
+      placeholder: |
+        1. 执行了什么操作或命令
+        2. 预期发生什么
+        3. 实际出现了什么错误
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏后的只读诊断输出（可选）
+      description: 仅保留状态码、错误类型与元数据，请先删除域名、IP、账号及密钥
+      render: shell
+  - type: checkboxes
+    id: redaction
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已确认以上内容不包含任何 Cookies、密钥、Token、真实账号或聊天正文
+          required: true
+        - label: 我已确认这不属于需要私下披露的安全漏洞
+          required: true

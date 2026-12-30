@@ -22,6 +22,8 @@ TOP = {
     ".gitignore",
     ".gitattributes",
     "README.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
     "LICENSE",
     "VERSION",
     "CHANGELOG.md",
@@ -36,6 +38,10 @@ TYPES = {
     "patches": {".patch"},
 }
 EXACT = {
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    ".github/ISSUE_TEMPLATE/bug_report.yml",
+    ".github/ISSUE_TEMPLATE/feature_request.yml",
+    ".github/ISSUE_TEMPLATE/config.yml",
     "relay/panel/styles.css",
     "config/production.env.example",
     "config/testing.env.example",
