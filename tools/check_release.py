@@ -61,7 +61,7 @@ RULES = {
     "assignment": r"""(?im)^\s*(?:export\s+)?[\w-]*(?:password|secret|api_key|channel_key|token)["']?\s*[:=]\s*["']?[\w./+~-]{12,}\s*["']?,?\s*$""",
     "user path": r"(?:[a-z]:[\\/]+(?:users|documents and settings)[\\/]|/(?:home|Users)/[^/\s]+/)",
     "remote URL": r"(?:https?|ssh|postgres(?:ql)?|redis|mysql)://[^/\s]+@",
-    "email": r"[\w.+-]+@(?!users\.noreply\.github\.com\b|(?:[\w-]+\.)*example\.(?:com|org|net)\b|[\w.-]+\.invalid\b)[\w.-]+\.[a-z]{2,}",
+    "email": r"(?<![\w.+-])(?!noreply@github\.com\b)[\w.+-]+@(?!users\.noreply\.github\.com\b|(?:[\w-]+\.)*example\.(?:com|org|net)\b|[\w.-]+\.invalid\b)[\w.-]+\.[a-z]{2,}",
 }
 IP = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
 
@@ -77,6 +77,15 @@ def permitted(name):
     if p.is_absolute() or "\\" in name or ":" in name or p.as_posix() != name:
         return False
     if name in TOP or name in EXACT or name in IMAGES:
+        return True
+    if (
+        len(p.parts) == 3
+        and p.parts[0] == ".github"
+        and p.parts[1] == "workflows"
+        and not p.name.startswith(".")
+        and p.name.lower() not in BLOCKED
+        and p.suffix in {".yml", ".yaml"}
+    ):
         return True
     if not p.parts or any(x.startswith(".") or x.lower() in BLOCKED for x in p.parts):
         return False
@@ -171,10 +180,16 @@ def verify_zip(path, files):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--index-only", action="store_true")
+    parser.add_argument("--head-only", action="store_true")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--pack", type=Path)
     group.add_argument("--verify", type=Path)
     args = parser.parse_args()
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import check_drift
+
     path = ROOT / ".local" / "exclude.txt"
     deny = (
         [
@@ -189,14 +204,20 @@ def main():
     index = snapshot(None, deny, cache)
     if not TOP.issubset(index):
         raise ValueError("required release files missing")
-    print(f"Index OK: {len(index)} files, {len(deny)} local exclusions")
+    env_count, version = check_drift.check_all(ROOT)
+    print(
+        f"Index OK: {len(index)} files, {len(deny)} local exclusions, "
+        f"{env_count} env vars covered, version {version} aligned"
+    )
     if args.index_only:
         if args.pack or args.verify:
             parser.error("packaging requires history checks")
         return
     if git("rev-parse", "--is-shallow-repository").strip() != b"false":
         raise ValueError("full history required")
-    revisions = git("rev-list", "--all", "HEAD").decode().splitlines()
+    revisions = (
+        git("rev-list", "HEAD") if args.head_only else git("rev-list", "--all", "HEAD")
+    ).decode().splitlines()
     for rev in revisions:
         check_text(rev[:10], git("cat-file", "commit", rev), deny)
         snapshot(rev, deny, cache)

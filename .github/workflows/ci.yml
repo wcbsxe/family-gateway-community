@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release-and-drift:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check index boundary
+        run: python tools/check_index.py
+      - name: Check full release boundary and history
+        run: python tools/check_release.py --head-only
+      - name: Check config and version drift
+        run: python tools/check_drift.py
+      - name: Run tools unit tests
+        run: python -m unittest discover -s tools -p "test_*.py"
+
+  relay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: relay/family-device/package-lock.json
+      - name: Install Relay dependencies
+        run: npm ci --prefix relay/family-device
+      - name: Run Relay tests
+        run: node --test relay/tests/*.test.js
+
+  backend-and-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: oven-sh/setup-bun@v2
+      - name: Clone pinned upstream repository
+        run: git clone --no-checkout https://github.com/DeconstructedCube/aistudio-api.git ../upstream
+      - name: Assemble backend source tree
+        run: python tools/assemble.py ../upstream --name ci
+      - name: Install backend Python dependencies
+        working-directory: .build/ci
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Run backend pytest
+        working-directory: .build/ci
+        env:
+          PYTHONPATH: src
+        run: python -m pytest -q -p no:cacheprovider --tb=short
+      - name: Run ruff check
+        working-directory: .build/ci
+        run: >
+          ruff check
+          --config 'lint.extend-per-file-ignores = {"src/aistudio_api/family/identity.py" = ["UP012"], "rollout_gate.py" = ["F401", "PTH101", "PTH105", "PTH123", "SIM105"], "test_verify_local.py" = ["E402"]}'
+          src/aistudio_api/family src/aistudio_api/api/routes_family_admin.py tests/unit/test_production_profile.py tests/unit/conftest.py ../../tools
+      - name: Install and verify web frontend
+        working-directory: .build/ci/web
+        run: |
+          bun install --frozen-lockfile
+          bun run lint
+          bun run type-check
+          bun run build
