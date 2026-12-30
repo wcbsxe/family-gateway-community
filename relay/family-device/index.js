@@ -28,6 +28,10 @@ const MAX_NOTES_CHARS=200;
 const VALID_TIERS=['','Free','Pro','Ultra','Ultra_20X'];
 const ACCOUNT_ACTIONS=['account_toggle','account_tier','account_notes','account_clear_cooldown','account_rotate','account_delete'];
 const SLOT_ACTIONS=['pause','resume','bind','unbind','initial_bind'];
+const POOL_ACTIONS=['pool_settings_update','pool_creator_upsert','pool_creator_rotate_key','pool_creator_toggle','pool_creator_revoke','pool_contributor_action'];
+const POOL_FAMILIES=['gemini-helium','gemini-4-hydrogen'];
+const POOL_CONTRIBUTOR_SUB_ACTIONS=['toggle','clear_cooldown','remove'];
+const POOL_KEY_PREFIX='sk-wdpool-';
 const SECRET_KEY_RE=/cookie|secret|password|token|key/i;
 const hash=value=>crypto.createHash('sha256').update(value).digest('hex');
 function requireOk(ok,message='验证失败，请重新发起操作'){
@@ -224,15 +228,121 @@ async function overview(port,signal,group,expected){
     lines:body.lines.map(({slot,name,version,account,shared,paused,active,draining,quota,prefs})=>
       ({slot,name,version,account,shared,paused,active,draining,quota,prefs:memberPrefsSummary(prefs)}))};
 }
+function sanitizePoolFamilies(raw){
+  if(!Array.isArray(raw))return [];
+  const out=[];
+  const seen=new Set();
+  for(const item of raw){
+    const id=typeof item==='string'?item.trim():'';
+    if(!POOL_FAMILIES.includes(id)||seen.has(id))continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+function sanitizePoolCreator(raw){
+  if(!raw||typeof raw!=='object'||Array.isArray(raw))return undefined;
+  const stats=raw.stats&&typeof raw.stats==='object'?raw.stats:{};
+  return {
+    authorized:raw.authorized===true,
+    member_id:Number.isSafeInteger(Number(raw.member_id))?Number(raw.member_id):0,
+    group:sanitizeText(raw.group,32),
+    name:sanitizeText(raw.name,64),
+    enabled:Boolean(raw.enabled),
+    allowed_families:sanitizePoolFamilies(raw.allowed_families),
+    allowed_models:Array.isArray(raw.allowed_models)?raw.allowed_models.filter(m=>typeof m==='string').slice(0,32):[],
+    max_concurrent:Number.isSafeInteger(Number(raw.max_concurrent))?Number(raw.max_concurrent):3,
+    daily_req_limit:Number.isSafeInteger(Number(raw.daily_req_limit))?Number(raw.daily_req_limit):0,
+    has_key:Boolean(raw.has_key),
+    key_prefix:sanitizeText(raw.key_prefix,64),
+    stats:{
+      day:sanitizeText(stats.day,16),
+      requests:nonNegInt(stats.requests)?stats.requests:0,
+      tokens:nonNegInt(stats.tokens)?stats.tokens:0,
+      total_requests:nonNegInt(stats.total_requests)?stats.total_requests:0,
+      total_tokens:nonNegInt(stats.total_tokens)?stats.total_tokens:0,
+      last_used_ms:nonNegInt(stats.last_used_ms)?stats.last_used_ms:0,
+    },
+    updated_ms:nonNegInt(raw.updated_ms)?raw.updated_ms:0,
+  };
+}
+function sanitizePoolResult(action,raw){
+  if(!raw||typeof raw!=='object'||Array.isArray(raw))return {ok:true};
+  const out={ok:raw.ok!==false};
+  if(action==='pool_settings_update'&&raw.settings&&typeof raw.settings==='object'){
+    out.settings={
+      enabled:Boolean(raw.settings.enabled),
+      allowed_families:sanitizePoolFamilies(raw.settings.allowed_families),
+      default_max_concurrent:Number.isSafeInteger(Number(raw.settings.default_max_concurrent))?Number(raw.settings.default_max_concurrent):3,
+    };
+  }
+  if((action==='pool_creator_upsert'||action==='pool_creator_rotate_key'||action==='pool_creator_toggle')&&raw.creator){
+    const cr=sanitizePoolCreator(raw.creator);
+    if(cr)out.creator=cr;
+  }
+  if((action==='pool_creator_upsert'||action==='pool_creator_rotate_key')&&typeof raw.key==='string'&&raw.key.startsWith(POOL_KEY_PREFIX)){
+    out.key=raw.key;
+  }
+  return out;
+}
 function command(op){
   requireOk(op&&typeof op==='object'&&!Array.isArray(op));
+  const {action}=op;
+  if(POOL_ACTIONS.includes(action)){
+    if(action==='pool_settings_update'){
+      requireOk(typeof op.enabled==='boolean','enabled 必须是布尔值');
+      const allowed=sanitizePoolFamilies(op.allowed_families);
+      requireOk(allowed.length>0,'请至少保留一个可共享模型家族');
+      const defConc=Number(op.default_max_concurrent);
+      requireOk(Number.isSafeInteger(defConc)&&defConc>=1&&defConc<=10,'默认最大并发须为 1 至 10 的整数');
+      return {action,enabled:op.enabled,allowed_families:allowed,default_max_concurrent:defConc};
+    }
+    const memberId=Number(op.member_id);
+    requireOk(Number.isSafeInteger(memberId)&&memberId>1,'成员 ID 无效');
+    if(action==='pool_creator_rotate_key'||action==='pool_creator_revoke'){
+      return {action,member_id:memberId};
+    }
+    if(action==='pool_creator_toggle'){
+      requireOk(typeof op.enabled==='boolean','enabled 必须是布尔值');
+      return {action,member_id:memberId,enabled:op.enabled};
+    }
+    if(action==='pool_creator_upsert'){
+      const allowed=sanitizePoolFamilies(op.allowed_families);
+      requireOk(allowed.length>0,'请至少授权一个模型家族');
+      const maxConc=Number(op.max_concurrent);
+      requireOk(Number.isSafeInteger(maxConc)&&maxConc>=1&&maxConc<=10,'最大并发须为 1 至 10 的整数');
+      const dailyLimit=Number(op.daily_req_limit);
+      requireOk(Number.isSafeInteger(dailyLimit)&&dailyLimit>=0&&dailyLimit<=10000,'每日请求上限须为 0 至 10000 的整数');
+      const norm={
+        action,
+        member_id:memberId,
+        allowed_families:allowed,
+        max_concurrent:maxConc,
+        daily_req_limit:dailyLimit,
+        issue_new_key:op.issue_new_key===true,
+      };
+      if(typeof op.enabled==='boolean')norm.enabled=op.enabled;
+      if(typeof op.group==='string')norm.group=sanitizeText(op.group,32);
+      if(typeof op.name==='string')norm.name=sanitizeText(op.name,64);
+      return norm;
+    }
+    if(action==='pool_contributor_action'){
+      const subAction=typeof op.sub_action==='string'?op.sub_action.trim():'';
+      requireOk(POOL_CONTRIBUTOR_SUB_ACTIONS.includes(subAction),'不支持的贡献者操作');
+      const norm={action,member_id:memberId,sub_action:subAction};
+      if(subAction==='toggle'){
+        requireOk(typeof op.enabled==='boolean','enabled 必须是布尔值');
+        norm.enabled=op.enabled;
+      }
+      return norm;
+    }
+  }
   const group=op.group;
   const groups=activeGroups();
   const multi=Boolean(groups);
   requireOk(multi?groups.includes(group):group===undefined);
   const rosterData=multi?(()=>{try{return loadRoster()}catch{throw new FamilyError(403,'前后端家庭组配置不一致')}})():null;
   const cap=expectedCapacity(group,rosterData??undefined);
-  const {action}=op;
   if(action==='account_import'){
     const {cookies,notes='',tier='',auth_user='0'}=op;
     requireOk(typeof cookies==='string'&&cookies.trim().length>0&&cookies.length<=MAX_COOKIES_CHARS,
@@ -319,7 +429,7 @@ async function begin(body,session){
   pending.set(options.challenge,record);
   return options;
 }
-async function finish(body,session,port){
+async function finish(body,session,port,opts={}){
   const p=pending.get(body.challenge);
   requireOk(p&&p.session===session&&p.expires>Date.now());
   pending.delete(body.challenge);
@@ -345,6 +455,11 @@ async function finish(body,session,port){
     const current=read('device.json');
     requireOk(current?.id===key.id&&current.counter===key.counter&&p.expires>Date.now());
     save({...key,counter:result.authenticationInfo.newCounter});
+    if(POOL_ACTIONS.includes(p.op?.action)){
+      requireOk(typeof opts?.poolExecutor==='function','鼠粮收集器管理接口未启用');
+      const poolRes=await opts.poolExecutor(p.op);
+      return {success:true,result:sanitizePoolResult(p.op.action,poolRes)};
+    }
     // Only the server-side operation stored at challenge issuance can be executed.
     let r;
     try{
@@ -365,7 +480,7 @@ async function finish(body,session,port){
     return {success:true};
   }
 }
-async function handle(req,res,authPort,port){
+async function handle(req,res,authPort,port,opts={}){
   const send=(s,b)=>{
     res.writeHead(s,{'Content-Type':'application/json','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'});
     res.end(JSON.stringify(b));
@@ -382,11 +497,14 @@ async function handle(req,res,authPort,port){
       requireOk(body&&typeof body==='object'&&body.type==='sign'&&body.operation?.action==='account_import');
     }
     requireOk(['pair','sign','finish'].includes(body.type));
-    const result=body.type==='finish'?await finish(body,session,port):await begin(body,session);
+    const result=body.type==='finish'?await finish(body,session,port,opts):await begin(body,session);
     send(200,result);
   }catch(e){
     if(e instanceof FamilyError)return send(e.status,{error:e.message});
     send(403,{error:'验证未完成，请刷新后检查状态'});
   }
 }
-module.exports={handle,overview,health,congestion,groupPrefs,memberPrefsSummary,sanitizeText,sanitizeResult,ACTIVE_MODELS};
+function isPaired(){
+  try{return Boolean(read('device.json'))}catch{return false}
+}
+module.exports={handle,overview,health,congestion,groupPrefs,memberPrefsSummary,sanitizeText,sanitizeResult,isPaired,ACTIVE_MODELS,POOL_ACTIONS};

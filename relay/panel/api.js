@@ -1949,3 +1949,96 @@ export async function saveMaintenanceStatus(payload) {
     body: payload,
   });
 }
+
+export async function fetchPoolOverview(signal) {
+  return requestJson('/family/api/pool/overview', { signal });
+}
+
+export async function savePoolShare(payload, signal) {
+  return requestJson('/family/api/pool/share', {
+    method: 'POST',
+    body: payload,
+    signal,
+  });
+}
+
+export async function togglePoolShare(enabled, signal) {
+  return requestJson('/family/api/pool/share/toggle', {
+    method: 'POST',
+    body: { enabled: Boolean(enabled) },
+    signal,
+  });
+}
+
+export async function revokePoolShare(signal) {
+  return requestJson('/family/api/pool/share', {
+    method: 'DELETE',
+    signal,
+  });
+}
+
+export async function rotateMyPoolCreatorKey(signal) {
+  return requestJson('/family/api/pool/creator-key/rotate', {
+    method: 'POST',
+    body: {},
+    signal,
+  });
+}
+
+export async function fetchAdminPoolOverview(signal) {
+  return requestJson('/family/api/admin/pool/overview', { signal });
+}
+
+export async function saveAdminPoolSettings(payload) {
+  const res = await deviceSign({
+    type: 'sign',
+    operation: {
+      action: 'pool_settings_update',
+      enabled: Boolean(payload?.enabled),
+      allowed_families: Array.isArray(payload?.allowed_families) ? payload.allowed_families : [],
+      default_max_concurrent: Number(payload?.default_max_concurrent),
+    },
+  });
+  return res?.result || res;
+}
+
+export async function mutateAdminPoolCreator(payload) {
+  const action = String(payload?.action || '').trim();
+  const map = {
+    upsert: 'pool_creator_upsert',
+    rotate_key: 'pool_creator_rotate_key',
+    toggle: 'pool_creator_toggle',
+    revoke: 'pool_creator_revoke',
+  };
+  const mapped = map[action];
+  if (!mapped) throw new ApiError(400, '不支持的创作者管理操作');
+  const operation = {
+    action: mapped,
+    member_id: Number(payload?.member_id),
+  };
+  if (mapped === 'pool_creator_upsert') {
+    operation.allowed_families = Array.isArray(payload?.allowed_families) ? payload.allowed_families : [];
+    operation.max_concurrent = Number(payload?.max_concurrent);
+    operation.daily_req_limit = Number(payload?.daily_req_limit);
+    operation.issue_new_key = payload?.issue_new_key === true;
+    if (typeof payload?.enabled === 'boolean') operation.enabled = payload.enabled;
+  } else if (mapped === 'pool_creator_toggle') {
+    operation.enabled = Boolean(payload?.enabled);
+  }
+  const res = await deviceSign({ type: 'sign', operation });
+  return res?.result || res;
+}
+
+export async function mutateAdminPoolContributor(payload) {
+  const subAction = String(payload?.action || '').trim();
+  const operation = {
+    action: 'pool_contributor_action',
+    member_id: Number(payload?.member_id),
+    sub_action: subAction,
+  };
+  if (subAction === 'toggle') {
+    operation.enabled = Boolean(payload?.enabled);
+  }
+  const res = await deviceSign({ type: 'sign', operation });
+  return res?.result || res;
+}

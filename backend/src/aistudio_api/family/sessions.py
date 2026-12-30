@@ -16,7 +16,8 @@ from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.gateway.session import SessionContext
 
 from .bindings import Binding, Bindings, Unavailable
-from .identity import member_id
+from .identity import member_id, verify_pool_bypass
+from .prefs import current_pool_request
 from .profile import testing
 from .usage import Usage, current_usage
 
@@ -29,6 +30,7 @@ class Route:
     binding: Binding
     client: AIStudioClient
     ctx: SessionContext
+    pool_request: bool = False
 
     def checked_context(self, service: "AccountService | None") -> SessionContext:
         aid = self.binding.account
@@ -125,16 +127,21 @@ async def bind_request(request: Request) -> AsyncIterator[None]:
     }:
         raise HTTPException(403, "该接口暂未支持家庭组隔离")
     member = member_id(request, family.key)
+    is_pool = verify_pool_bypass(request, family.key, member)
     try:
         with family.bindings.acquire(member) as binding:
             route = await family.route(binding)
+            if is_pool:
+                route = Route(route.binding, route.client, route.ctx, pool_request=True)
             token = current.set(route)
+            pool_token = current_pool_request.set(is_pool)
             usage = Usage(family.bindings.db, binding.version)
             usage_token = current_usage.set(usage)
             try:
                 yield
             finally:
                 current_usage.reset(usage_token)
+                current_pool_request.reset(pool_token)
                 current.reset(token)
                 usage.close()
     except Unavailable as exc:

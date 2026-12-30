@@ -21,6 +21,12 @@ const familyUsage=familyUsageModule.configure(dest);
 const familyCookies=familyUsageModule.configureCookies(dest);
 const familyPrefs=familyUsageModule.configurePrefs(dest);
 const familyAdmin=require('./family-admin-api').configureAdmin(dest,{getActiveChats:()=>activeChats});
+const familyPool=require('./family-pool').configurePool(dest,{
+  usagePort:Number(process.env.FAMILY_USAGE_PORT),
+  getActiveChats:()=>activeChats,
+  readMaintenance:()=>maintenance.readMaintenance({activeChats}),
+  isDevicePaired:()=>device.isPaired(),
+});
 const maintenance=require('./family-maintenance');
 const device=require('./family-device/index.js');
 let activeChats=0;
@@ -46,12 +52,14 @@ const PANEL_ASSETS={
   '/family/assets/views-member.js':['views-member.js','text/javascript; charset=utf-8'],
   '/family/assets/qr.js':['qr.js','text/javascript; charset=utf-8'],
   '/family/assets/views-karing.js':['views-karing.js','text/javascript; charset=utf-8'],
+  '/family/assets/views-pool.js':['views-pool.js','text/javascript; charset=utf-8'],
   '/family/assets/app.js':['app.js','text/javascript; charset=utf-8'],
 };
 const UNIFIED_PORTAL_EXACT=new Set([
   '/','/sign-in','/sign-in/','/family','/family/',
   '/dashboard','/dashboard/','/keys','/keys/',
   '/models','/models/','/playground','/playground/',
+  '/pool','/pool/',
   '/usage-logs','/usage-logs/',
   '/login','/login/','/console','/console/',
 ]);
@@ -324,8 +332,10 @@ const server=http.createServer((req,res)=>{
   if(original==='/family/api/usage')return familyUsage(req,res);
   if(original==='/family/api/cookies')return familyCookies(req,res);
   if(original==='/family/api/prefs')return familyPrefs(req,res);
+  if(original.startsWith('/family/api/admin/pool/'))return familyPool.handleAdminApi(req,res);
+  if(original.startsWith('/family/api/pool/'))return familyPool.handleMemberApi(req,res);
   if(original.startsWith('/family/api/admin/'))return familyAdmin(req,res);
-  if(original==='/family/api/device')return device.handle(req,res,dest,Number(process.env.FAMILY_USAGE_PORT));
+  if(original==='/family/api/device')return device.handle(req,res,dest,Number(process.env.FAMILY_USAGE_PORT),{poolExecutor:op=>familyPool.executeSignedAdminOp(op)});
   if(Object.prototype.hasOwnProperty.call(PANEL_ASSETS,original)){
     if(!['GET','HEAD'].includes(req.method)){res.writeHead(405);return res.end()}
     const [filename,contentType]=PANEL_ASSETS[original];
@@ -363,6 +373,22 @@ const server=http.createServer((req,res)=>{
   }
   const path=apiPath(req,original);
   if(/^\/diagnostics(?:\/|$)/.test(path)){res.writeHead(404);res.end();return;}
+  if(familyPool.isPoolBearer(req.headers.authorization)){
+    if(/^\/(?:family|api|pg)(?:\/|$)/.test(original)){
+      return apiError(res,403,'聚合共享 Key 仅支持 /v1/models 与 /v1/chat/completions');
+    }
+    return familyPool.handlePoolApiRequest(req,res,{
+      path,
+      original,
+      streamFilter,
+      sseNoticeChunk,
+      firstKeepAliveMs,
+      keepAliveMs,
+      apiError,
+      onChatStart:()=>{activeChats+=1;},
+      onChatEnd:()=>{if(activeChats>0)activeChats-=1;},
+    });
+  }
   const chat=path==='/v1/chat/completions'&&req.method==='POST';
   const isModelGen=chat||(req.method==='POST'&&/^\/(?:v1\/(?:completions|responses)|v1beta\/models\/)/i.test(path));
   if(isModelGen){
@@ -393,6 +419,7 @@ const server=http.createServer((req,res)=>{
   delete opts.headers['x-audit-receipt'];
   delete opts.headers['x-family-member'];
   delete opts.headers['x-family-control'];
+  delete opts.headers['x-family-pool'];
   if(chat){
     opts.headers['accept-encoding']='identity';
     req.on('data',b=>stats.bytes+=b.length);

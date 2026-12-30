@@ -52,6 +52,8 @@ export const state = {
   systemData: null,
   karingMenuData: null,
   karingSelectedIds: new Set(),
+  poolOverviewData: null,
+  adminPoolData: null,
   maintenanceStatus: null,
   maintenancePollTimer: null,
   maintenanceTickTimer: null,
@@ -378,6 +380,8 @@ export function clearAll() {
   state.systemData = null;
   state.karingMenuData = null;
   state.karingSelectedIds.clear();
+  state.poolOverviewData = null;
+  state.adminPoolData = null;
   state.adminMaintenanceData = null;
   state.tokensData = null;
   clearRevealedKeys();

@@ -8,6 +8,7 @@ import random
 import sqlite3
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 from fastapi import HTTPException
@@ -338,8 +339,34 @@ def set_member_prefs(
     )
 
 
-def get_effective_prefs(db: sqlite3.Connection, member: int) -> EffectivePrefs:
+current_pool_request: ContextVar[bool] = ContextVar(
+    "family_pool_request", default=False
+)
+
+
+def get_effective_prefs(
+    db: sqlite3.Connection,
+    member: int,
+    *,
+    pool_request: bool | None = None,
+) -> EffectivePrefs:
     gp = get_group_prefs(db)
+    is_pool = current_pool_request.get() if pool_request is None else bool(pool_request)
+    if is_pool:
+        # Shared-pool calls must never apply contributor's personal prompt injection or retry toggles.
+        return EffectivePrefs(
+            retry_mode="off",
+            inject_enabled=False,
+            inject_position="user_tail",
+            inject_text="",
+            inject_skip_non_stream=True,
+            group_retry_enabled=gp.retry_enabled,
+            group_inject_enabled=gp.inject_enabled,
+            first_token_redraw_enabled=bool(gp.first_token_redraw_enabled),
+            auto_continue_enabled=False,
+            group_first_token_redraw_enabled=gp.first_token_redraw_enabled,
+            group_auto_continue_enabled=gp.auto_continue_enabled,
+        )
     mp = get_member_prefs(db, member)
     return EffectivePrefs(
         retry_mode=mp.retry_mode if gp.retry_enabled else "off",

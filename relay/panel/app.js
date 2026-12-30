@@ -63,6 +63,7 @@ import {
 } from './views-admin.js';
 import { renderMemberPortal, loadMemberPrefs } from './views-member.js';
 import { renderKaringMenu } from './views-karing.js';
+import { renderPoolView } from './views-pool.js';
 import { renderLoginView } from './views-login.js';
 import { renderTokensView } from './views-tokens.js';
 import { renderModelsView } from './views-models.js';
@@ -93,6 +94,7 @@ const ADMIN_GROUPS = [
       { id: 'accounts', label: '上游账号池', icon: 'accounts', path: '/family#accounts' },
       { id: 'vps', label: 'VPS 与节点', icon: 'vps', path: '/family#vps' },
       { id: 'karing', label: '节点导入', icon: 'qr', path: '/family#karing' },
+      { id: 'pool', label: '鼠粮收集器', icon: 'share', path: '/family#pool' },
       { id: 'analytics', label: '用量与诊断', icon: 'analytics', path: '/family#analytics' },
       { id: 'newapi', label: 'New API 联动', icon: 'newapi', path: '/family#newapi' },
       { id: 'system', label: '系统与运维', icon: 'system', path: '/family#system' },
@@ -108,6 +110,7 @@ const MEMBER_API_SECTIONS = [
   { id: 'tokens', label: 'API 令牌', shortLabel: '令牌', icon: 'key', path: '/keys' },
   { id: 'models', label: '模型广场', shortLabel: '模型', icon: 'models', path: '/models' },
   { id: 'playground', label: '演练场', shortLabel: '对话', icon: 'playground', path: '/playground' },
+  { id: 'pool', label: '鼠粮收集器', shortLabel: '鼠粮', icon: 'share', path: '/pool' },
   { id: 'logs', label: '调用日志', shortLabel: '日志', icon: 'logs', path: '/usage-logs' },
 ];
 const MEMBER_ALL_SECTIONS = [
@@ -329,6 +332,9 @@ export function resolveLocationTarget(pathname, hash = '') {
   }
   if (p === '/playground' || p === '/console/playground') {
     return { isLoginPath: false, adminRoute: 'playground', memberSection: 'playground' };
+  }
+  if (p === '/pool') {
+    return { isLoginPath: false, adminRoute: 'pool', memberSection: 'pool' };
   }
   if (p === '/usage-logs' || p === '/console/log') {
     return { isLoginPath: false, adminRoute: 'logs', memberSection: 'logs' };
@@ -780,6 +786,13 @@ function renderApiDashboard(container, { admin = false }) {
       desc: admin ? '查看生产管理员边界说明，或切入测试调试。' : '轻量 SSE 流式对话验证，支持思考块折叠与即用即清。',
     },
     {
+      id: 'pool',
+      href: admin ? '/family#pool' : '/pool',
+      icon: 'share',
+      title: '鼠粮收集器',
+      desc: admin ? '管理 Helium / Hydrogen 跨组鼠粮收集器、授权创作者与调度事件。' : '一键投喂富余 Helium / 4 Hydrogen 额度，自动屏蔽个人注入词。',
+    },
+    {
       id: 'logs',
       href: '/usage-logs',
       icon: 'logs',
@@ -860,6 +873,16 @@ function renderCurrentAdminRoute() {
       break;
     case 'karing':
       renderKaringMenu(stageEl, { onRefresh: () => loadAndRenderRouteExtras('karing') });
+      break;
+    case 'pool':
+      setActiveViewCleanup(
+        renderPoolView(stageEl, {
+          admin: true,
+          user: state.session?.user,
+          navigate: navigateAdmin,
+          onIdentityChanged: handleIdentityChanged,
+        })
+      );
       break;
     case 'analytics':
       renderAnalytics(stageEl, ctx);
@@ -1425,6 +1448,14 @@ function renderUnifiedMemberShell() {
         user,
         initialModel: initModel,
         onGoTokens: () => navigateMember('tokens'),
+        onIdentityChanged: handleIdentityChanged,
+      })
+    );
+  } else if (state.portalSection === 'pool') {
+    setActiveViewCleanup(
+      renderPoolView(memberStageEl, {
+        admin: false,
+        user,
         onIdentityChanged: handleIdentityChanged,
       })
     );

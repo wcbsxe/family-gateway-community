@@ -11,6 +11,12 @@ const {
   readCredential,
 } = require('./family-roster');
 const device = require('./family-device/index.js');
+const {MODEL_FAMILIES, hasValidPoolHeaderOverride} = require('./family-pool');
+const POOL_MODEL_NAMES = new Set(
+  Object.values(MODEL_FAMILIES)
+    .flatMap(m => m.aliases || [])
+    .map(a => String(a).toLowerCase())
+);
 
 const MAX_TIME_MS = 9223372036854;
 const MAX_REGISTRY_BYTES = 128 * 1024;
@@ -436,6 +442,7 @@ function safeNewApiChannel(raw) {
     test_time: typeof raw.test_time === 'number' && Number.isFinite(raw.test_time) ? raw.test_time : 0,
     base_url_host: extractBaseUrlHost(raw.base_url),
     has_family_rules: detectFamilyRules(raw),
+    has_pool_header_override: hasValidPoolHeaderOverride(raw),
   };
 }
 
@@ -1069,6 +1076,17 @@ function adminHandler(authPort, usagePort, key, opts = {}) {
                 checks.push({level: 'ok', scope: g, message: `分组 "${g}" 已有 ${enabled.length} 个已启用渠道`});
                 if (!enabled.some(ch => ch.has_family_rules)) {
                   checks.push({level: 'warn', scope: g, message: `分组 "${g}" 的已启用渠道未检测到参数覆盖规则 (param_override / header_override)`});
+                }
+                for (const ch of enabled) {
+                  const chModels = String(ch.models || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+                  const carriesPoolModel = chModels.some(m => POOL_MODEL_NAMES.has(m));
+                  if (carriesPoolModel && !ch.has_pool_header_override) {
+                    checks.push({
+                      level: 'warn',
+                      scope: g,
+                      message: `渠道「${ch.name || '#' + ch.id}」包含共享池模型但未配置 header_override: {"X-Family-Pool": "{client_header:X-Family-Pool}"}，鼠粮收集器将阻断向该分组派发`,
+                    });
+                  }
                 }
               }
             }

@@ -320,6 +320,12 @@ const PATHS = {
     ['rect', { x: 3.5, y: 14.5, width: 6, height: 6, rx: 1 }],
     ['path', { d: 'M14.5 14.5h2v2h-2zM18.5 14.5h2v2h-2zM14.5 18.5h2v2h-2zM18.5 18.5h2v2h-2z' }],
   ],
+  share: [
+    ['circle', { cx: 18, cy: 5.5, r: 2.5 }],
+    ['circle', { cx: 6, cy: 12, r: 2.5 }],
+    ['circle', { cx: 18, cy: 18.5, r: 2.5 }],
+    ['path', { d: 'M8.2 10.8l7.6-4.1M8.2 13.2l7.6 4.1' }],
+  ],
 };
 
 export function icon(name, size = '') {
