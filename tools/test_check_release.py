@@ -44,6 +44,14 @@ class ReleaseTests(unittest.TestCase):
         ):
             self.assertIsNotNone(detect(value))
         self.assertIsNone(detect("127.0.0.1 admin@example.org"))
+        self.assertIsNone(detect("committer GitHub <noreply@github.com>"))
+        self.assertIsNone(detect("12345+bot@users.noreply.github.com"))
+        for bad_email in (
+            "alice@" + "github.com",
+            "foo.noreply@" + "github.com",
+            "noreply@" + "github.com.evil.org",
+        ):
+            self.assertEqual(detect(bad_email), "email")
         self.assertIsNotNone(detect("LOCAL-ONLY", ["local-only"]))
 
     def test_private_configuration(self):

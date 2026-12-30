@@ -57,7 +57,7 @@ RULES = {
     "assignment": r"""(?im)^\s*(?:export\s+)?[\w-]*(?:password|secret|api_key|channel_key|token)["']?\s*[:=]\s*["']?[\w./+~-]{12,}\s*["']?,?\s*$""",
     "user path": r"(?:[a-z]:[\\/]+(?:users|documents and settings)[\\/]|/(?:home|Users)/[^/\s]+/)",
     "remote URL": r"(?:https?|ssh|postgres(?:ql)?|redis|mysql)://[^/\s]+@",
-    "email": r"[\w.+-]+@(?!users\.noreply\.github\.com\b|(?:[\w-]+\.)*example\.(?:com|org|net)\b|[\w.-]+\.invalid\b)[\w.-]+\.[a-z]{2,}",
+    "email": r"(?<![\w.+-])(?!noreply@github\.com(?![\w.-]))[\w.+-]+@(?!users\.noreply\.github\.com\b|(?:[\w-]+\.)*example\.(?:com|org|net)\b|[\w.-]+\.invalid\b)[\w.-]+\.[a-z]{2,}",
 }
 IP = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
 
