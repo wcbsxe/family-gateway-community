@@ -1,0 +1,24 @@
+name: 功能建议
+description: 提出新功能、运维工具或文档改进建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点
+      description: 请描述你希望解决的问题或运维/开发痛点
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案
+      description: 请描述你期望的交互、命令或配置方式
+    validations:
+      required: true
+  - type: textarea
+    id: boundaries
+    attributes:
+      label: 边界与兼容性说明（可选）
+      description: 是否涉及单组/多组兼容、发布边界约束或额外运行依赖
