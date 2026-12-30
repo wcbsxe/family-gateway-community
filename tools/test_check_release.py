@@ -3,8 +3,10 @@
 import unittest
 import zipfile
 from io import BytesIO
+from unittest import mock
 
-from check_release import check_text, detect, permitted, verify_zip
+import check_release
+from check_release import check_text, detect, history_revisions, permitted, verify_zip
 
 
 class ReleaseTests(unittest.TestCase):
@@ -74,6 +76,15 @@ class ReleaseTests(unittest.TestCase):
             verify_zip(data, {"LICENSE": b"changed"})
         with self.assertRaises(ValueError):
             verify_zip(data, {})
+
+    def test_history_revisions_scope(self):
+        with mock.patch.object(check_release, "git", return_value=b"abc123\ndef456\n") as git_mock:
+            self.assertEqual(history_revisions(head_only=False), ["abc123", "def456"])
+            git_mock.assert_called_once_with("rev-list", "--all", "HEAD")
+
+        with mock.patch.object(check_release, "git", return_value=b"abc123\n") as git_mock:
+            self.assertEqual(history_revisions(head_only=True), ["abc123"])
+            git_mock.assert_called_once_with("rev-list", "HEAD")
 
 
 if __name__ == "__main__":

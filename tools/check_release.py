@@ -172,9 +172,19 @@ def verify_zip(path, files):
                 raise ValueError("ZIP content or metadata")
 
 
+def history_revisions(head_only=False):
+    args = ("rev-list", "HEAD") if head_only else ("rev-list", "--all", "HEAD")
+    return git(*args).decode().splitlines()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--index-only", action="store_true")
+    parser.add_argument(
+        "--head-only",
+        action="store_true",
+        help="Only check commit history reachable from HEAD",
+    )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--pack", type=Path)
     group.add_argument("--verify", type=Path)
@@ -203,7 +213,7 @@ def main():
         return
     if git("rev-parse", "--is-shallow-repository").strip() != b"false":
         raise ValueError("full history required")
-    revisions = git("rev-list", "--all", "HEAD").decode().splitlines()
+    revisions = history_revisions(head_only=args.head_only)
     for rev in revisions:
         check_text(rev[:10], git("cat-file", "commit", rev), deny)
         snapshot(rev, deny, cache)
