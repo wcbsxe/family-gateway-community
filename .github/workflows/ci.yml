@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Clone upstream and assemble backend
+        run: |
+          git clone --no-checkout https://github.com/DeconstructedCube/aistudio-api.git ../upstream
+          python tools/assemble.py ../upstream --name ci
+
+      - name: Install Python dependencies and run pytest + ruff
+        working-directory: .build/ci
+        run: |
+          python -m venv .venv
+          . .venv/bin/activate
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" ruff
+          PYTHONPATH=src python -m pytest -q -p no:cacheprovider --tb=short
+          ruff check src/aistudio_api/family src/aistudio_api/api/routes_family_admin.py tests/unit/test_production_profile.py tests/unit/conftest.py ../../tools
+
+      - name: Install and verify web frontend with Bun
+        working-directory: .build/ci/web
+        run: |
+          bun install --frozen-lockfile
+          bun run lint
+          bun run type-check
+          bun run build
+
+      - name: Install Relay dependencies and run Node tests
+        run: |
+          npm ci --prefix relay/family-device
+          node --test relay/tests/*.test.js
+
+      - name: Run index, config/version, tools unittest, and full release check
+        run: |
+          python tools/check_index.py
+          python tools/check_config_version.py
+          python -m unittest discover -s tools -p "test_*.py"
+          python tools/check_release.py

@@ -13,11 +13,18 @@ class ReleaseTests(unittest.TestCase):
             "docs/test.md",
             "config/testing.env.example",
             "tools/check_release.py",
+            ".github/workflows/ci.yml",
+            ".github/workflows/release.yaml",
         ):
             self.assertTrue(permitted(name))
         for name in (
             "docs/../test.md",
             ".local/test.py",
+            ".github/secret.txt",
+            ".github/CODEOWNERS",
+            ".github/workflows/script.sh",
+            ".github/workflows/.hidden.yml",
+            ".github/workflows/nested/ci.yml",
             "relay/.env",
             "relay/config.json",
             "backend/accounts/test.py",

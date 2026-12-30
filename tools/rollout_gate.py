@@ -14,11 +14,10 @@ import os
 import re
 import sqlite3
 import subprocess
-import sys
 import time
 import urllib.parse
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import Any
 
@@ -107,17 +106,13 @@ def write_maintenance_atomic(
     tmp = target.parent / f".{target.name}.tmp-{os.getpid()}"
     content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        with tmp.open("w", encoding="utf-8", newline="\n") as fh:
             fh.write(content)
             fh.flush()
-            try:
+            with suppress(OSError):
                 os.fsync(fh.fileno())
-            except OSError:
-                pass
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
+        with suppress(OSError):
+            tmp.chmod(0o600)
         if (
             owner
             and pwd is not None
@@ -128,7 +123,7 @@ def write_maintenance_atomic(
             pw = pwd.getpwnam(owner)
             gr = grp.getgrnam(owner)
             os.chown(tmp, pw.pw_uid, gr.gr_gid)
-        os.replace(tmp, target)
+        tmp.replace(target)
     except Exception:
         try:
             if tmp.exists():
@@ -256,10 +251,8 @@ def fetch_relay_status(relay_url: str, timeout: float = 4.0) -> dict[str, Any]:
     except Exception as exc:
         return {"ok": False, "http": 0, "body": None, "error": str(exc)[:160]}
     finally:
-        try:
+        with suppress(Exception):
             conn.close()
-        except Exception:
-            pass
 
 
 def _is_long_request(

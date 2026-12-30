@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import sqlite3
 import time
@@ -960,6 +961,20 @@ DEFAULT_TOPOLOGY_LINKS: list[dict[str, Any]] = [
 ]
 
 
+def _load_seed_topology() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    raw_path = (os.getenv("FAMILY_TOPOLOGY_FILE") or "").strip()
+    if raw_path:
+        path = Path(raw_path)
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                nodes = data.get("nodes")
+                links = data.get("links", [])
+                if isinstance(nodes, list) and isinstance(links, list):
+                    return nodes, links
+    return DEFAULT_TOPOLOGY_NODES, DEFAULT_TOPOLOGY_LINKS
+
+
 def seed_default_topology(
     db: sqlite3.Connection, *, force: bool = False, actor: str = "admin"
 ) -> dict[str, Any]:
@@ -967,11 +982,12 @@ def seed_default_topology(
     link_count = int(db.execute("SELECT COUNT(*) FROM infra_links").fetchone()[0])
     if node_count > 0 and not force:
         return {"seeded": False, "nodes": node_count, "links": link_count}
-    node_rows = [_validate_node(n) for n in DEFAULT_TOPOLOGY_NODES]
+    seed_nodes, seed_links = _load_seed_topology()
+    node_rows = [_validate_node(n) for n in seed_nodes]
     with db:
         for row in node_rows:
             db.execute(_UPSERT_NODE_SQL, row)
-        link_rows = [_validate_link(db, lnk) for lnk in DEFAULT_TOPOLOGY_LINKS]
+        link_rows = [_validate_link(db, lnk) for lnk in seed_links]
         for row in link_rows:
             db.execute(_UPSERT_LINK_SQL, row)
     record_audit(

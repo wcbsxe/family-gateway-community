@@ -22,8 +22,8 @@ def sign_pool_bypass(channel_key: str, member: int, ts: int | None = None) -> st
     if not channel_key or type(member) is not int or member <= 0:
         raise ValueError("invalid pool signature inputs")
     eff_ts = int(time.time()) if ts is None else int(ts)
-    msg = f"pool:{POOL_SIG_VERSION}:{member}:{eff_ts}".encode("utf-8")
-    digest = hmac.new(channel_key.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    msg = f"pool:{POOL_SIG_VERSION}:{member}:{eff_ts}".encode()
+    digest = hmac.new(channel_key.encode(), msg, hashlib.sha256).hexdigest()
     return f"{POOL_SIG_VERSION}.{eff_ts}.{digest}"
 
 

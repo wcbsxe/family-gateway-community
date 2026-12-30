@@ -10,6 +10,8 @@ import sys
 import zipfile
 from pathlib import Path, PurePosixPath
 
+from check_config_version import check_repo as check_config_version_repo
+
 ROOT = Path(__file__).resolve().parents[1]
 IMAGES = {
     "relay/panel/logo.svg": "e32a3b1eef0aa28c2eb9a616a662fdeef95b45c7ca1b3d37fdad0bd22befadb6",
@@ -71,6 +73,14 @@ def permitted(name):
     if p.is_absolute() or "\\" in name or ":" in name or p.as_posix() != name:
         return False
     if name in TOP or name in EXACT or name in IMAGES:
+        return True
+    if (
+        len(p.parts) == 3
+        and p.parts[0] == ".github"
+        and p.parts[1] == "workflows"
+        and not p.parts[2].startswith(".")
+        and p.suffix in {".yml", ".yaml"}
+    ):
         return True
     if not p.parts or any(x.startswith(".") or x.lower() in BLOCKED for x in p.parts):
         return False
@@ -183,6 +193,9 @@ def main():
     index = snapshot(None, deny, cache)
     if not TOP.issubset(index):
         raise ValueError("required release files missing")
+    drift_errors = check_config_version_repo(ROOT)
+    if drift_errors:
+        raise ValueError("config/version drift: " + "; ".join(drift_errors))
     print(f"Index OK: {len(index)} files, {len(deny)} local exclusions")
     if args.index_only:
         if args.pack or args.verify:
